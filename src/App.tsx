@@ -34,6 +34,19 @@ import {
   saveSettings,
   showAndroidCursorTest,
 } from './lib/storage';
+import {
+  checkGithubForUpdate,
+  formatBytes,
+  isNativeUpdaterAvailable,
+  openNativeExternalUrl,
+  openNativeInstallPermissionSettings,
+  resolveEffectiveGithubRepo,
+  subscribeNativeUpdateProgress,
+  triggerNativeApkDownloadAndInstall,
+  triggerNativeInstallPendingApk,
+  type GithubUpdateCheckResult,
+  type NativeUpdateProgress,
+} from './lib/updater';
 import type {
   ActionId,
   AppSettings,
@@ -100,6 +113,83 @@ export default function App() {
   const [cursorOverlayAttached, setCursorOverlayAttached] = useState(() => isAndroidCursorOverlayAttached());
   const [canDrawOverlays, setCanDrawOverlays] = useState(() => canAndroidDrawOverlays());
   const [accessibilityBannerDismissed, setAccessibilityBannerDismissed] = useState(false);
+
+  const [updateInfo, setUpdateInfo] = useState<GithubUpdateCheckResult | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<NativeUpdateProgress>({
+    status: 'idle',
+    progress: 0,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    message: '',
+  });
+
+  const handleCheckForUpdates = useCallback(
+    async (silent = false) => {
+      const repo = resolveEffectiveGithubRepo(settings.githubRepo);
+      if (!repo && silent) return;
+      setUpdateChecking(true);
+      try {
+        const result = await checkGithubForUpdate(settings.githubRepo);
+        setUpdateInfo(result);
+        if (result.status === 'update_available') {
+          setUpdateBannerDismissed(false);
+        }
+      } finally {
+        setUpdateChecking(false);
+      }
+    },
+    [settings.githubRepo]
+  );
+
+  const handleStartUpdateDownload = useCallback(() => {
+    if (!updateInfo?.downloadUrl) {
+      if (updateInfo?.releaseHtmlUrl) {
+        openNativeExternalUrl(updateInfo.releaseHtmlUrl);
+      }
+      return;
+    }
+    const fileName = updateInfo.fileName || `AsafAir-${updateInfo.latestTag || 'latest'}.apk`;
+    if (isNativeUpdaterAvailable()) {
+      setUpdateProgress({
+        status: 'downloading',
+        progress: 1,
+        downloadedBytes: 0,
+        totalBytes: updateInfo.sizeBytes ?? 0,
+        message: "GitHub'dan APK indiriliyor...",
+      });
+      triggerNativeApkDownloadAndInstall(updateInfo.downloadUrl, fileName);
+    } else {
+      const a = document.createElement('a');
+      a.href = updateInfo.downloadUrl;
+      a.download = fileName;
+      a.rel = 'noopener noreferrer';
+      a.click();
+    }
+  }, [updateInfo]);
+
+  const handleInstallPendingUpdate = useCallback(() => {
+    triggerNativeInstallPendingApk();
+  }, []);
+
+  // Subscribe to native Android APK download/install progress callbacks
+  useEffect(() => {
+    return subscribeNativeUpdateProgress((prog) => {
+      setUpdateProgress(prog);
+    });
+  }, []);
+
+  // Automatically check GitHub Releases for a newer AsafAir version on startup
+  useEffect(() => {
+    if (!settings.autoCheckUpdates) return;
+    const repo = resolveEffectiveGithubRepo(settings.githubRepo);
+    if (!repo) return;
+    const timer = window.setTimeout(() => {
+      void handleCheckForUpdates(true);
+    }, 1400);
+    return () => window.clearTimeout(timer);
+  }, [settings.autoCheckUpdates, settings.githubRepo, handleCheckForUpdates]);
 
   // Refresh native Android Accessibility & dark green cursor overlay status when returning from System Settings
   useEffect(() => {
@@ -499,6 +589,103 @@ export default function App() {
           </button>
         </div>
 
+        {/* GitHub Releases Automatic Update Banner */}
+        {updateInfo?.status === 'update_available' && !updateBannerDismissed && (
+          <div className="mb-4 rounded-2xl bg-emerald-950/95 dark:bg-[#0D1E18] border border-emerald-600/50 p-4 text-emerald-50 space-y-2.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0 text-xs">
+                <div className="font-semibold text-emerald-200">
+                  Yeni AsafAir sürümü hazır: v{updateInfo.latestVersion}
+                  <span className="font-normal text-emerald-400/90 ml-2 font-mono tabular-nums">
+                    (Mevcut: v{updateInfo.currentVersion}
+                    {updateInfo.sizeBytes ? ` · ${formatBytes(updateInfo.sizeBytes)}` : ''})
+                  </span>
+                </div>
+                {updateInfo.releaseNotes && (
+                  <p className="text-emerald-100/80 mt-0.5 line-clamp-2">{updateInfo.releaseNotes}</p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {updateProgress.status === 'needs_install_permission' ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => openNativeInstallPermissionSettings()}
+                      className="min-h-[36px] px-3.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+                    >
+                      Kurulum İzni Ver
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleInstallPendingUpdate}
+                      className="min-h-[36px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+                    >
+                      Kurulumu Başlat
+                    </button>
+                  </>
+                ) : updateProgress.status === 'ready_to_install' ? (
+                  <button
+                    type="button"
+                    onClick={handleInstallPendingUpdate}
+                    className="min-h-[36px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+                  >
+                    Tekrar Kur
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={updateProgress.status === 'downloading'}
+                    onClick={handleStartUpdateDownload}
+                    className="min-h-[36px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+                  >
+                    {updateProgress.status === 'downloading'
+                      ? `İndiriliyor %${updateProgress.progress}`
+                      : 'İndir ve Kur'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setUpdateBannerDismissed(true)}
+                  className="min-h-[36px] px-3 rounded-xl text-xs font-medium text-emerald-300 hover:text-white cursor-pointer"
+                >
+                  Sonra
+                </button>
+              </div>
+            </div>
+
+            {updateProgress.status === 'downloading' && (
+              <div className="space-y-1">
+                <div className="w-full h-1.5 rounded-full bg-emerald-900 overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-400 transition-all duration-150"
+                    style={{ width: `${Math.max(4, Math.min(100, updateProgress.progress))}%` }}
+                  />
+                </div>
+                <div className="text-[11px] font-mono tabular-nums text-emerald-300/90">
+                  {updateProgress.message}
+                  {updateProgress.totalBytes > 0
+                    ? ` · ${formatBytes(updateProgress.downloadedBytes)} / ${formatBytes(updateProgress.totalBytes)}`
+                    : ''}
+                </div>
+              </div>
+            )}
+
+            {(updateProgress.status === 'needs_install_permission' ||
+              updateProgress.status === 'ready_to_install' ||
+              updateProgress.status === 'error') &&
+              updateProgress.message && (
+                <p
+                  className={`text-[11px] ${
+                    updateProgress.status === 'error' ? 'text-red-300' : 'text-emerald-200/90'
+                  }`}
+                >
+                  {updateProgress.message}
+                </p>
+              )}
+          </div>
+        )}
+
         {/* Android APK Accessibility Status / Prompt Banner on Tablet Receiver */}
         {isNativeAndroid && role === 'tablet' && !accessibilityActive && !accessibilityBannerDismissed && (
           <div className="mb-4 rounded-2xl bg-white dark:bg-[#16191F] border border-emerald-500/40 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -659,6 +846,12 @@ export default function App() {
             initialSection={settingsInitialSection}
             onChangeSettings={handleUpdateSettings}
             onSyncToPeers={handleSyncSettingsToPeers}
+            updateInfo={updateInfo}
+            updateChecking={updateChecking}
+            updateProgress={updateProgress}
+            onCheckForUpdates={() => void handleCheckForUpdates(false)}
+            onStartUpdateDownload={handleStartUpdateDownload}
+            onInstallPendingUpdate={handleInstallPendingUpdate}
           />
         )}
       </main>

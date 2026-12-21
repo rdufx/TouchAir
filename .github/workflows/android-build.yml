@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-android:
     name: AsafAir Android APK
@@ -13,6 +16,23 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Compute AsafAir version metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION_CODE="${GITHUB_RUN_NUMBER}"
+          VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
+          RELEASE_TAG="v${VERSION_NAME}"
+
+          echo "ASAFAIR_VERSION_CODE=${VERSION_CODE}" >> "${GITHUB_ENV}"
+          echo "ASAFAIR_VERSION_NAME=${VERSION_NAME}" >> "${GITHUB_ENV}"
+          echo "ASAFAIR_RELEASE_TAG=${RELEASE_TAG}" >> "${GITHUB_ENV}"
+          echo "VITE_APP_VERSION=${VERSION_NAME}" >> "${GITHUB_ENV}"
+          echo "VITE_APP_VERSION_CODE=${VERSION_CODE}" >> "${GITHUB_ENV}"
+          echo "VITE_GITHUB_REPO=${GITHUB_REPOSITORY}" >> "${GITHUB_ENV}"
+
+          echo "Building AsafAir ${RELEASE_TAG} (versionCode=${VERSION_CODE}) for ${GITHUB_REPOSITORY}"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -24,6 +44,12 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+
+      - name: Restore consistent Android debug keystore for in-place updates
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: asafair-debug-keystore-v1
 
       - name: Setup Android SDK
         shell: bash
@@ -105,6 +131,7 @@ jobs:
           test -f android/app/src/main/java/com/asafair/pad/TouchAirAccessibilityService.java
           test -f android/app/src/main/java/com/asafair/pad/TouchAirLanTransport.java
           test -f android/app/src/main/java/com/asafair/pad/AsafAirBackgroundService.java
+          test -f android/app/src/main/java/com/asafair/pad/AsafAirUpdater.java
           test -f android/app/src/main/res/xml/touchair_accessibility_service.xml
           test -f android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
           test -f android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png
@@ -114,6 +141,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p ~/.android
           pushd android >/dev/null
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon --stacktrace
@@ -124,6 +152,7 @@ jobs:
 
           mkdir -p release
           cp "${SRC_APK}" release/AsafAir-debug.apk
+          cp "${SRC_APK}" "release/AsafAir-${ASAFAIR_RELEASE_TAG}.apk"
 
           APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
           if [[ -x "${APKSIGNER}" ]]; then
@@ -131,12 +160,37 @@ jobs:
             echo "APK signature verified successfully."
           fi
 
-          ls -lh release/AsafAir-debug.apk
+          ls -lh release/
 
-      - name: Upload AsafAir Debug APK
+      - name: Upload AsafAir Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: AsafAir-debug-apk
           path: release/AsafAir-debug.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish GitHub Release for In-App Auto-Update
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          COMMIT_MSG=$(git log -1 --pretty=%s || echo "Yeni AsafAir güncellemesi")
+          NOTES="AsafAir ${ASAFAIR_RELEASE_TAG} (Build #${ASAFAIR_VERSION_CODE}) — ${COMMIT_MSG}"
+
+          if gh release view "${ASAFAIR_RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${ASAFAIR_RELEASE_TAG}" \
+              "release/AsafAir-${ASAFAIR_RELEASE_TAG}.apk" \
+              "release/AsafAir-debug.apk" \
+              --clobber
+          else
+            gh release create "${ASAFAIR_RELEASE_TAG}" \
+              "release/AsafAir-${ASAFAIR_RELEASE_TAG}.apk" \
+              "release/AsafAir-debug.apk" \
+              --latest \
+              --title "AsafAir ${ASAFAIR_RELEASE_TAG}" \
+              --notes "${NOTES}"
+          fi
+          echo "Published GitHub Release ${ASAFAIR_RELEASE_TAG} for automatic in-app updates."
+

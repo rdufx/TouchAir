@@ -5,6 +5,7 @@ import {
   Download,
   ExternalLink,
   Hand,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Smartphone,
@@ -17,6 +18,16 @@ import {
   openAndroidAccessibilitySettings,
   openAndroidAppDetailsSettings,
 } from '../lib/storage';
+import {
+  BUILD_GITHUB_REPO,
+  formatBytes,
+  getInstalledAppVersion,
+  openNativeExternalUrl,
+  openNativeInstallPermissionSettings,
+  resolveEffectiveGithubRepo,
+  type GithubUpdateCheckResult,
+  type NativeUpdateProgress,
+} from '../lib/updater';
 import {
   ACTION_CATALOG,
   DEFAULT_SETTINGS,
@@ -38,6 +49,12 @@ interface SettingsViewProps {
   initialSection?: SettingsSection;
   onChangeSettings: (next: AppSettings) => void;
   onSyncToPeers: () => void;
+  updateInfo?: GithubUpdateCheckResult | null;
+  updateChecking?: boolean;
+  updateProgress?: NativeUpdateProgress;
+  onCheckForUpdates?: () => void;
+  onStartUpdateDownload?: () => void;
+  onInstallPendingUpdate?: () => void;
 }
 
 const ACTION_CATEGORIES: ActionCategory[] = [
@@ -208,13 +225,21 @@ export function SettingsView({
   initialSection = 'touch',
   onChangeSettings,
   onSyncToPeers,
+  updateInfo = null,
+  updateChecking = false,
+  updateProgress,
+  onCheckForUpdates,
+  onStartUpdateDownload,
+  onInstallPendingUpdate,
 }: SettingsViewProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [syncedNotice, setSyncedNotice] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [isNativeAndroid] = useState(() => isAndroidNativeBridgeAvailable());
   const [accessibilityActive, setAccessibilityActive] = useState(() => isAndroidAccessibilityEnabled());
+  const [installedVersion] = useState(() => getInstalledAppVersion());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const effectiveRepo = resolveEffectiveGithubRepo(settings.githubRepo);
 
   useEffect(() => {
     if (!isNativeAndroid) return;
@@ -710,13 +735,167 @@ export function SettingsView({
               </p>
             </div>
 
+            {/* GitHub Automatic Updates Card */}
+            <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-emerald-700/35 p-5 space-y-3.5">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                    <RefreshCw className={`w-4 h-4 text-emerald-600 dark:text-emerald-400 ${updateChecking ? 'animate-spin' : ''}`} />
+                    Otomatik Güncelleme (GitHub Releases)
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
+                    Uygulama her açılışta GitHub deposundaki son sürümü kontrol eder; yeni APK varsa doğrudan indirip
+                    Android kurulumunu başlatır.
+                  </p>
+                </div>
+                <span className="text-xs font-mono tabular-nums text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0">
+                  v{installedVersion.versionName} (#{installedVersion.versionCode})
+                </span>
+              </div>
+
+              <label className="block">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  GitHub Depo Adresi (owner/repo)
+                </span>
+                <input
+                  type="text"
+                  value={settings.githubRepo}
+                  onChange={(e) => onChangeSettings({ ...settings, githubRepo: e.target.value })}
+                  placeholder={BUILD_GITHUB_REPO || 'kullaniciadi/asafair'}
+                  className="mt-1.5 w-full min-h-[42px] px-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#2A303C] text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
+                />
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  {BUILD_GITHUB_REPO
+                    ? `GitHub Actions derlemesinden otomatik algılandı: ${BUILD_GITHUB_REPO}`
+                    : 'GitHub Actions üzerinden derlenen APK deposunu otomatik gömer; isterseniz buradan değiştirebilirsiniz.'}
+                </span>
+              </label>
+
+              <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.autoCheckUpdates}
+                  onChange={(e) => onChangeSettings({ ...settings, autoCheckUpdates: e.target.checked })}
+                  className="w-4 h-4 rounded accent-emerald-600"
+                />
+                Uygulama açılırken yeni sürümü otomatik kontrol et
+              </label>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={updateChecking || !effectiveRepo}
+                  onClick={() => onCheckForUpdates?.()}
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-45 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${updateChecking ? 'animate-spin' : ''}`} />
+                  {updateChecking ? 'Kontrol Ediliyor...' : 'Güncellemeleri Kontrol Et'}
+                </button>
+
+                {updateInfo?.status === 'update_available' && (
+                  updateProgress?.status === 'needs_install_permission' ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => openNativeInstallPermissionSettings()}
+                        className="min-h-[40px] px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+                      >
+                        Kurulum İzni Ver
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onInstallPendingUpdate?.()}
+                        className="min-h-[40px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+                      >
+                        Kurulumu Başlat
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={updateProgress?.status === 'downloading'}
+                      onClick={() => onStartUpdateDownload?.()}
+                      className="min-h-[40px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-55 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      {updateProgress?.status === 'downloading'
+                        ? `İndiriliyor %${updateProgress.progress}`
+                        : `v${updateInfo.latestVersion} İndir ve Kur`}
+                    </button>
+                  )
+                )}
+
+                {updateInfo?.releaseHtmlUrl && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!openNativeExternalUrl(updateInfo.releaseHtmlUrl!)) {
+                        window.location.href = updateInfo.releaseHtmlUrl!;
+                      }
+                    }}
+                    className="min-h-[40px] px-3 py-2 rounded-xl bg-slate-100 dark:bg-[#1E232D] hover:bg-slate-200 dark:hover:bg-[#272D39] text-xs font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    GitHub Release
+                  </button>
+                )}
+              </div>
+
+              {updateProgress?.status === 'downloading' && (
+                <div className="space-y-1">
+                  <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-[#232832] overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-600 transition-all duration-150"
+                      style={{ width: `${Math.max(4, Math.min(100, updateProgress.progress))}%` }}
+                    />
+                  </div>
+                  <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    {updateProgress.message}
+                    {updateProgress.totalBytes > 0
+                      ? ` · ${formatBytes(updateProgress.downloadedBytes)} / ${formatBytes(updateProgress.totalBytes)}`
+                      : ''}
+                  </div>
+                </div>
+              )}
+
+              {updateInfo && (
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34] text-xs">
+                  {updateInfo.status === 'update_available' && (
+                    <div className="text-emerald-700 dark:text-emerald-400 font-medium">
+                      Yeni sürüm bulundu: v{updateInfo.latestVersion}
+                      {updateInfo.sizeBytes ? ` (${formatBytes(updateInfo.sizeBytes)})` : ''}
+                    </div>
+                  )}
+                  {updateInfo.status === 'up_to_date' && (
+                    <div className="text-slate-700 dark:text-slate-300">
+                      Uygulamanız güncel (v{updateInfo.currentVersion} · GitHub son sürüm: {updateInfo.latestTag}).
+                    </div>
+                  )}
+                  {(updateInfo.status === 'error' || updateInfo.status === 'no_repo') && (
+                    <div className="text-amber-600 dark:text-amber-400">{updateInfo.errorMessage}</div>
+                  )}
+                  {updateProgress?.message && updateProgress.status !== 'idle' && updateProgress.status !== 'downloading' && (
+                    <div
+                      className={`mt-1 text-[11px] ${
+                        updateProgress.status === 'error'
+                          ? 'text-red-500'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    >
+                      {updateProgress.message}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
             <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] p-5 space-y-3.5">
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 GitHub Actions ile Android APK Derleme
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                Tüm Android SDK, Capacitor 7.6 kurulumu, yerel MediaPipe WASM paketlemesi, Gradle derlemesi ve imza
-                doğrulaması tek bir GitHub Actions iş akışı dosyasında toplanmıştır.
+                Her push işleminde GitHub Actions yeni sürüm numarasını otomatik artırır, APK&apos;yı tutarlı imza ile
+                derler ve GitHub Releases altında yayınlayarak telefon ile tablette otomatik güncelleme sunar.
               </p>
               <div className="space-y-2 text-xs">
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
@@ -734,9 +913,11 @@ export function SettingsView({
                   </div>
                 </div>
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
-                  <div className="font-semibold text-slate-900 dark:text-slate-100">3. Tek Dosya GitHub Actions İş Akışı</div>
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    3. Otomatik GitHub Release Yayını
+                  </div>
                   <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    .github/workflows/android-build.yml → Actions → AsafAir-debug-apk
+                    .github/workflows/android-build.yml → Releases → AsafAir-v1.0.x.apk
                   </div>
                 </div>
               </div>

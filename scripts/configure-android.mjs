@@ -35,6 +35,46 @@ function ensureVariablesGradle() {
   }
 }
 
+function ensureAppVersion() {
+  const buildGradlePath = path.join(androidRoot, 'app', 'build.gradle');
+  if (!fs.existsSync(buildGradlePath)) return;
+  const rawCode = Number(process.env.ASAFAIR_VERSION_CODE || process.env.VITE_APP_VERSION_CODE || '1');
+  const versionCode = Number.isInteger(rawCode) && rawCode > 0 ? rawCode : 1;
+  const versionName = (process.env.ASAFAIR_VERSION_NAME || process.env.VITE_APP_VERSION || `1.0.${versionCode}`).trim();
+  const safeVersionName = versionName.replace(/[^0-9A-Za-z._-]/g, '') || `1.0.${versionCode}`;
+
+  let content = fs.readFileSync(buildGradlePath, 'utf8');
+  content = content.replace(/versionCode\s+\d+/, `versionCode ${versionCode}`);
+  content = content.replace(/versionName\s+"[^"]*"/, `versionName "${safeVersionName}"`);
+  fs.writeFileSync(buildGradlePath, content, 'utf8');
+  console.log(`Set Android versionName="${safeVersionName}", versionCode=${versionCode} in android/app/build.gradle.`);
+}
+
+function ensureFileProviderPaths() {
+  const xmlDir = path.join(resDir, 'xml');
+  fs.mkdirSync(xmlDir, { recursive: true });
+  const filePathsXml = path.join(xmlDir, 'file_paths.xml');
+  const cacheEntry = '    <cache-path name="asafair_updates" path="updates/" />';
+
+  if (fs.existsSync(filePathsXml)) {
+    let content = fs.readFileSync(filePathsXml, 'utf8');
+    if (!content.includes('asafair_updates')) {
+      content = content.replace('</paths>', `${cacheEntry}\n</paths>`);
+      fs.writeFileSync(filePathsXml, content, 'utf8');
+    }
+  } else {
+    const fresh = `<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <external-path name="my_images" path="." />
+    <cache-path name="my_cache_images" path="." />
+${cacheEntry}
+</paths>
+`;
+    fs.writeFileSync(filePathsXml, fresh, 'utf8');
+  }
+  console.log('Verified res/xml/file_paths.xml with asafair_updates cache path.');
+}
+
 function installAndroidIcons() {
   if (!fs.existsSync(iconSourceRoot)) {
     console.warn('Warning: resources/android-icons not found, skipping custom launcher icons.');
@@ -148,6 +188,7 @@ function ensureManifestPermissionsAndService() {
     '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />',
     '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
     '<uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />',
+    '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
     '<uses-feature android:name="android.hardware.camera" android:required="false" />',
     '<uses-feature android:name="android.hardware.camera.front" android:required="false" />',
     '<uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />',
@@ -1989,6 +2030,306 @@ public class TouchAirLanTransport {
   console.log('Created TouchAirLanTransport.java (Tailscale + Wi-Fi LAN TCP server & dual discovery).');
 }
 
+function writeUpdaterJava(packageDir, packageLine) {
+  const updaterCode = `${packageLine}
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.net.Uri;
+import android.os.Build;
+import android.provider.Settings;
+import androidx.core.content.FileProvider;
+import java.io.BufferedInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.Locale;
+import org.json.JSONObject;
+
+/**
+ * Native GitHub Release APK downloader & Android FileProvider package installer for AsafAir.
+ * Only permits HTTPS downloads from github.com / *.githubusercontent.com hosts.
+ */
+public class AsafAirUpdater {
+    public interface Listener {
+        void onProgress(String status, int progress, long downloadedBytes, long totalBytes, String message);
+    }
+
+    private volatile boolean downloading = false;
+    private volatile File pendingApkFile = null;
+
+    public static String getAppVersionInfoJson(Context context) {
+        JSONObject obj = new JSONObject();
+        try {
+            PackageInfo pi = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            String vName = pi.versionName != null ? pi.versionName : "1.0.0";
+            long vCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                ? pi.getLongVersionCode()
+                : pi.versionCode;
+            obj.put("versionName", vName);
+            obj.put("versionCode", vCode);
+        } catch (Exception e) {
+            try {
+                obj.put("versionName", "1.0.0");
+                obj.put("versionCode", 1);
+            } catch (Exception ignored) {
+            }
+        }
+        return obj.toString();
+    }
+
+    public static boolean canRequestPackageInstalls(Context context) {
+        if (context == null) return false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                return context.getPackageManager().canRequestPackageInstalls();
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static void openInstallPermissionSettings(Context context) {
+        if (context == null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent intent = new Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:" + context.getPackageName())
+            );
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(intent);
+        }
+    }
+
+    private static boolean isAllowedDownloadUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        try {
+            URL url = new URL(rawUrl.trim());
+            if (!"https".equalsIgnoreCase(url.getProtocol())) return false;
+            String host = url.getHost() != null ? url.getHost().toLowerCase(Locale.US) : "";
+            return host.equals("github.com")
+                || host.equals("api.github.com")
+                || host.endsWith(".githubusercontent.com");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public void downloadAndInstall(Context context, String downloadUrl, String fileName, Listener listener) {
+        if (context == null || listener == null) return;
+        if (downloading) {
+            listener.onProgress("downloading", 0, 0, 0, "İndirme zaten devam ediyor...");
+            return;
+        }
+        if (!isAllowedDownloadUrl(downloadUrl)) {
+            listener.onProgress("error", 0, 0, 0, "Geçersiz güncelleme bağlantısı (yalnızca GitHub HTTPS desteklenir).");
+            return;
+        }
+
+        final Context appCtx = context.getApplicationContext();
+        downloading = true;
+        listener.onProgress("downloading", 1, 0, 0, "GitHub'dan APK indiriliyor...");
+
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            File tmpFile = null;
+            try {
+                File updatesDir = new File(appCtx.getCacheDir(), "updates");
+                if (!updatesDir.exists()) {
+                    updatesDir.mkdirs();
+                }
+
+                // Clean older cached APKs to keep storage tidy
+                File[] oldFiles = updatesDir.listFiles();
+                if (oldFiles != null) {
+                    for (File old : oldFiles) {
+                        old.delete();
+                    }
+                }
+
+                String safeName = (fileName != null && !fileName.trim().isEmpty())
+                    ? fileName.replaceAll("[^A-Za-z0-9._-]", "_")
+                    : "AsafAir-update.apk";
+                if (!safeName.toLowerCase(Locale.US).endsWith(".apk")) {
+                    safeName = safeName + ".apk";
+                }
+
+                File finalFile = new File(updatesDir, safeName);
+                tmpFile = new File(updatesDir, safeName + ".tmp");
+
+                // Follow up to 5 HTTPS redirects safely (GitHub Releases redirects to objects.githubusercontent.com)
+                String currentUrl = downloadUrl.trim();
+                int redirects = 0;
+                while (redirects < 6) {
+                    if (!isAllowedDownloadUrl(currentUrl)) {
+                        throw new SecurityException("Yönlendirme adresi güvenli değil.");
+                    }
+                    URL url = new URL(currentUrl);
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(30000);
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setRequestProperty("User-Agent", "AsafAir-Android-Updater");
+                    conn.setRequestProperty("Accept", "application/octet-stream");
+                    int code = conn.getResponseCode();
+                    if (code == HttpURLConnection.HTTP_MOVED_PERM
+                        || code == HttpURLConnection.HTTP_MOVED_TEMP
+                        || code == HttpURLConnection.HTTP_SEE_OTHER
+                        || code == 307
+                        || code == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        conn = null;
+                        if (loc == null || loc.isEmpty()) {
+                            throw new Exception("GitHub yönlendirmesi boş döndü.");
+                        }
+                        currentUrl = loc;
+                        redirects++;
+                        continue;
+                    }
+                    if (code < 200 || code >= 300) {
+                        throw new Exception("GitHub indirme hatası (HTTP " + code + ").");
+                    }
+                    break;
+                }
+
+                if (conn == null) {
+                    throw new Exception("Çok fazla yönlendirme oluştu.");
+                }
+
+                long totalBytes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                    ? conn.getContentLengthLong()
+                    : conn.getContentLength();
+
+                try (InputStream in = new BufferedInputStream(conn.getInputStream());
+                     FileOutputStream out = new FileOutputStream(tmpFile)) {
+                    byte[] buffer = new byte[16384];
+                    long downloaded = 0;
+                    int read;
+                    int lastPercent = -1;
+                    long lastEmitMs = 0;
+                    while ((read = in.read(buffer)) != -1) {
+                        out.write(buffer, 0, read);
+                        downloaded += read;
+                        long now = System.currentTimeMillis();
+                        int percent = totalBytes > 0
+                            ? (int) Math.min(99, (downloaded * 100L) / totalBytes)
+                            : 50;
+                        if (percent != lastPercent && (now - lastEmitMs > 120 || percent >= 99)) {
+                            lastPercent = percent;
+                            lastEmitMs = now;
+                            listener.onProgress("downloading", percent, downloaded, totalBytes, "İndiriliyor...");
+                        }
+                    }
+                    out.flush();
+                }
+
+                // Basic APK sanity verification (ZIP magic bytes "PK" + minimum size)
+                if (!tmpFile.exists() || tmpFile.length() < 100000L) {
+                    throw new Exception("İndirilen APK dosyası eksik görünüyor.");
+                }
+                try (FileInputStream fis = new FileInputStream(tmpFile)) {
+                    int b0 = fis.read();
+                    int b1 = fis.read();
+                    if (b0 != 0x50 || b1 != 0x4B) {
+                        throw new Exception("İndirilen dosya geçerli bir APK değil.");
+                    }
+                }
+
+                if (finalFile.exists()) {
+                    finalFile.delete();
+                }
+                if (!tmpFile.renameTo(finalFile)) {
+                    throw new Exception("APK dosyası kaydedilemedi.");
+                }
+
+                pendingApkFile = finalFile;
+                downloading = false;
+
+                if (!canRequestPackageInstalls(appCtx)) {
+                    listener.onProgress(
+                        "needs_install_permission",
+                        100,
+                        finalFile.length(),
+                        finalFile.length(),
+                        "APK indirildi. Kurulum için \"Bilinmeyen uygulamalara izin ver\" ayarını açın."
+                    );
+                    return;
+                }
+
+                launchApkInstaller(appCtx, finalFile);
+                listener.onProgress(
+                    "ready_to_install",
+                    100,
+                    finalFile.length(),
+                    finalFile.length(),
+                    "Android kurulum ekranı açıldı."
+                );
+            } catch (Exception e) {
+                downloading = false;
+                if (tmpFile != null && tmpFile.exists()) {
+                    tmpFile.delete();
+                }
+                String msg = e.getMessage() != null ? e.getMessage() : "APK indirilemedi.";
+                listener.onProgress("error", 0, 0, 0, msg);
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        }, "AsafAir-ApkUpdater").start();
+    }
+
+    public boolean installPendingApk(Context context, Listener listener) {
+        if (context == null) return false;
+        File file = pendingApkFile;
+        if (file == null || !file.exists()) {
+            if (listener != null) {
+                listener.onProgress("error", 0, 0, 0, "Hazır APK bulunamadı, lütfen tekrar indirin.");
+            }
+            return false;
+        }
+        if (!canRequestPackageInstalls(context)) {
+            openInstallPermissionSettings(context);
+            return false;
+        }
+        try {
+            launchApkInstaller(context.getApplicationContext(), file);
+            if (listener != null) {
+                listener.onProgress("ready_to_install", 100, file.length(), file.length(), "Android kurulum ekranı açıldı.");
+            }
+            return true;
+        } catch (Exception e) {
+            if (listener != null) {
+                listener.onProgress("error", 0, 0, 0, "Kurulum başlatılamadı: " + e.getMessage());
+            }
+            return false;
+        }
+    }
+
+    private void launchApkInstaller(Context context, File apkFile) {
+        Uri apkUri = FileProvider.getUriForFile(
+            context,
+            context.getPackageName() + ".fileprovider",
+            apkFile
+        );
+        Intent intent = new Intent(Intent.ACTION_VIEW);
+        intent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        context.startActivity(intent);
+    }
+}
+`;
+
+  fs.writeFileSync(path.join(packageDir, 'AsafAirUpdater.java'), updaterCode, 'utf8');
+  console.log('Created AsafAirUpdater.java (GitHub Release APK downloader & Android installer).');
+}
+
 function patchMainActivity() {
   const mainActivityPath = findMainActivity(javaSrcRoot);
   if (!mainActivityPath) {
@@ -2003,6 +2344,7 @@ function patchMainActivity() {
   writeAccessibilityServiceJava(packageDir, packageLine);
   writeBackgroundServiceJava(packageDir, packageLine);
   writeLanTransportJava(packageDir, packageLine);
+  writeUpdaterJava(packageDir, packageLine);
 
   const patched = `${packageLine}
 
@@ -2023,12 +2365,14 @@ import org.json.JSONObject;
 public class MainActivity extends BridgeActivity {
     private static final int REQ_POST_NOTIFICATIONS = 9012;
     private TouchAirLanTransport lanTransport;
+    private AsafAirUpdater apkUpdater;
     private volatile boolean backgroundKeepAlive = true;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        apkUpdater = new AsafAirUpdater();
         lanTransport = new TouchAirLanTransport(getApplicationContext(), new TouchAirLanTransport.Listener() {
             @Override
             public void onMessage(String jsonMessage) {
@@ -2263,15 +2607,87 @@ public class MainActivity extends BridgeActivity {
         public void setBackgroundKeepAlive(boolean enabled) {
             backgroundKeepAlive = enabled;
         }
+
+        @JavascriptInterface
+        public String getAppVersionInfo() {
+            return AsafAirUpdater.getAppVersionInfoJson(getApplicationContext());
+        }
+
+        @JavascriptInterface
+        public boolean canRequestPackageInstalls() {
+            return AsafAirUpdater.canRequestPackageInstalls(getApplicationContext());
+        }
+
+        @JavascriptInterface
+        public void openInstallPermissionSettings() {
+            runOnUiThread(() -> AsafAirUpdater.openInstallPermissionSettings(MainActivity.this));
+        }
+
+        @JavascriptInterface
+        public void downloadAndInstallUpdate(String downloadUrl, String fileName) {
+            if (apkUpdater == null) return;
+            apkUpdater.downloadAndInstall(
+                getApplicationContext(),
+                downloadUrl,
+                fileName,
+                (status, progress, downloadedBytes, totalBytes, message) -> {
+                    try {
+                        JSONObject obj = new JSONObject();
+                        obj.put("status", status);
+                        obj.put("progress", progress);
+                        obj.put("downloadedBytes", downloadedBytes);
+                        obj.put("totalBytes", totalBytes);
+                        obj.put("message", message != null ? message : "");
+                        dispatchToWeb("__asafAirUpdateProgress", obj.toString());
+                    } catch (Exception ignored) {
+                    }
+                }
+            );
+        }
+
+        @JavascriptInterface
+        public boolean installPendingUpdate() {
+            if (apkUpdater == null) return false;
+            return apkUpdater.installPendingApk(
+                getApplicationContext(),
+                (status, progress, downloadedBytes, totalBytes, message) -> {
+                    try {
+                        JSONObject obj = new JSONObject();
+                        obj.put("status", status);
+                        obj.put("progress", progress);
+                        obj.put("downloadedBytes", downloadedBytes);
+                        obj.put("totalBytes", totalBytes);
+                        obj.put("message", message != null ? message : "");
+                        dispatchToWeb("__asafAirUpdateProgress", obj.toString());
+                    } catch (Exception ignored) {
+                    }
+                }
+            );
+        }
+
+        @JavascriptInterface
+        public void openExternalUrl(String url) {
+            if (url == null || !url.trim().startsWith("https://")) return;
+            runOnUiThread(() -> {
+                try {
+                    Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url.trim()));
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(intent);
+                } catch (Exception ignored) {
+                }
+            });
+        }
     }
 }
 `;
 
   fs.writeFileSync(mainActivityPath, patched, 'utf8');
-  console.log('Patched MainActivity.java with AsafAir Tailscale/LAN + Camera Background Service + Accessibility JS bridge.');
+  console.log('Patched MainActivity.java with AsafAir Tailscale/LAN + Camera Background Service + Accessibility + GitHub Auto-Updater JS bridge.');
 }
 
 ensureVariablesGradle();
+ensureAppVersion();
+ensureFileProviderPaths();
 installAndroidIcons();
 writeAccessibilityResources();
 ensureManifestPermissionsAndService();

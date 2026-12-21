@@ -118,6 +118,8 @@ export interface AppSettings {
   syncCameraMappings: boolean;
   customShortcutLabel: string;
   customServerUrl: string;
+  githubRepo: string;
+  autoCheckUpdates: boolean;
   theme: 'dark' | 'light';
 }
 
@@ -304,6 +306,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   syncCameraMappings: false,
   customShortcutLabel: 'Ctrl+Shift+S',
   customServerUrl: '',
+  githubRepo: '',
+  autoCheckUpdates: true,
   theme: 'dark',
 };
 
