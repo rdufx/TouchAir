@@ -14,21 +14,25 @@ import { TabletWorkspace } from './components/TabletWorkspace';
 import { TouchpadSurface } from './components/TouchpadSurface';
 import { usePairingSocket } from './hooks/usePairingSocket';
 import {
+  canAndroidDrawOverlays,
   dispatchNativeActionBridge,
   dispatchNativeCursorBridge,
   dispatchNativeScrollBridge,
   dispatchNativeTextBridge,
   generateRoomCode,
   isAndroidAccessibilityEnabled,
+  isAndroidCursorOverlayAttached,
   isAndroidLanBridgeAvailable,
   isAndroidNativeBridgeAvailable,
   loadSavedLanHost,
   loadSavedRoomCode,
   loadSettings,
   openAndroidAccessibilitySettings,
+  openAndroidOverlaySettings,
   saveLanHost,
   saveRoomCode,
   saveSettings,
+  showAndroidCursorTest,
 } from './lib/storage';
 import type {
   ActionId,
@@ -93,15 +97,24 @@ export default function App() {
   const [incomingText, setIncomingText] = useState('');
   const [isNativeAndroid] = useState(() => isAndroidNativeBridgeAvailable());
   const [accessibilityActive, setAccessibilityActive] = useState(() => isAndroidAccessibilityEnabled());
+  const [cursorOverlayAttached, setCursorOverlayAttached] = useState(() => isAndroidCursorOverlayAttached());
+  const [canDrawOverlays, setCanDrawOverlays] = useState(() => canAndroidDrawOverlays());
   const [accessibilityBannerDismissed, setAccessibilityBannerDismissed] = useState(false);
 
-  // Refresh native Android Accessibility status when user returns from System Settings
+  // Refresh native Android Accessibility & dark green cursor overlay status when returning from System Settings
   useEffect(() => {
     if (!isNativeAndroid) return;
-    const refresh = () => setAccessibilityActive(isAndroidAccessibilityEnabled());
+    const refresh = () => {
+      setAccessibilityActive(isAndroidAccessibilityEnabled());
+      setCursorOverlayAttached(isAndroidCursorOverlayAttached());
+      setCanDrawOverlays(canAndroidDrawOverlays());
+    };
+    refresh();
+    const poll = window.setInterval(refresh, 3000);
     window.addEventListener('focus', refresh);
     document.addEventListener('visibilitychange', refresh);
     return () => {
+      window.clearInterval(poll);
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', refresh);
     };
@@ -516,12 +529,40 @@ export default function App() {
         )}
 
         {isNativeAndroid && role === 'tablet' && accessibilityActive && (
-          <div className="mb-4 rounded-2xl bg-white dark:bg-[#16191F] border border-emerald-500/35 px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
-            <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-              Tüm Ekran Tablet Kontrolü Aktif:
-            </span>{' '}
-            AsafAir&apos;i alta alıp istediğiniz uygulamaya (Ana Ekran, YouTube, Chrome) geçebilirsiniz; yüzen imleç ve
-            tüm dokunmatik/el hareketleri doğrudan Android ekranında çalışır.
+          <div className="mb-4 rounded-2xl bg-white dark:bg-[#16191F] border border-emerald-700/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-300">
+            <div>
+              <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                {cursorOverlayAttached
+                  ? 'Koyu Yeşil Sistem İmleci Aktif:'
+                  : 'Erişilebilirlik Açık (İmleç Katmanı Bekleniyor):'}
+              </span>{' '}
+              {cursorOverlayAttached
+                ? "AsafAir'i alta alıp Ana Ekran, YouTube veya Chrome'a geçebilirsin; koyu yeşil fare imleci ve tüm hareketler doğrudan Android ekranında görünür."
+                : 'Cihazın varsayılan katmanı engelliyorsa aşağıdaki "Üstte Göster İzni" butonundan izin verip "İmleci Göster"e dokun.'}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {!cursorOverlayAttached && !canDrawOverlays && (
+                <button
+                  type="button"
+                  onClick={() => openAndroidOverlaySettings()}
+                  className="min-h-[34px] px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+                >
+                  Üstte Göster İzni
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  showAndroidCursorTest();
+                  window.setTimeout(() => {
+                    setCursorOverlayAttached(isAndroidCursorOverlayAttached());
+                  }, 200);
+                }}
+                className="min-h-[34px] px-3 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+              >
+                İmleci Göster
+              </button>
+            </div>
           </div>
         )}
 
@@ -638,7 +679,7 @@ export default function App() {
                 onClick={() => setActiveTab(item.id)}
                 className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer ${
                   active
-                    ? 'text-blue-600 dark:text-blue-400'
+                    ? 'text-emerald-700 dark:text-emerald-400'
                     : 'text-slate-500 dark:text-slate-400'
                 }`}
               >

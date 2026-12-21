@@ -147,6 +147,7 @@ function ensureManifestPermissionsAndService() {
     '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />',
     '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />',
     '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+    '<uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />',
     '<uses-feature android:name="android.hardware.camera" android:required="false" />',
     '<uses-feature android:name="android.hardware.camera.front" android:required="false" />',
     '<uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />',
@@ -426,6 +427,7 @@ import android.accessibilityservice.GestureDescription;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -433,12 +435,16 @@ import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Point;
 import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
 import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -447,10 +453,13 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
 /**
- * Full system-wide Android tablet controller:
- * - Renders a real floating cursor over ALL Android apps via TYPE_ACCESSIBILITY_OVERLAY (no extra permission needed).
- * - Executes taps, double-taps, long-press right-click, drag-and-drop, 2-finger pinch zoom, smooth scrolling,
- *   remote keyboard text input, volume/media keys, and global system actions across the entire tablet screen.
+ * Full system-wide Android tablet controller for AsafAir:
+ * - Renders a crisp, high-contrast DARK GREEN hardware-accelerated floating cursor on a single full-screen
+ *   transparent non-touchable overlay (zero WindowManager.updateViewLayout spam, 60-120fps smooth motion).
+ * - Uses TYPE_ACCESSIBILITY_OVERLAY primarily (no extra permission needed) with automatic Android 11+
+ *   display-bound WindowContext AND automatic TYPE_APPLICATION_OVERLAY fallback for strict OEM ROMs.
+ * - Aligns every tap, double-tap, long-press, drag, pinch-zoom, and 2-finger scroll to the exact screen
+ *   pixel beneath the dark green cursor tip using getLocationOnScreen().
  */
 public class TouchAirAccessibilityService extends AccessibilityService {
     private static volatile TouchAirAccessibilityService instance;
@@ -460,10 +469,15 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private static volatile boolean dragLocked = false;
     private static volatile float dragStartX = 0.5f;
     private static volatile float dragStartY = 0.5f;
-    private static volatile boolean clickPulse = false;
+    private static volatile boolean peerConnected = false;
+    private static volatile long clickPulseStartMs = 0L;
+    private static volatile float clickPulseX = 0.5f;
+    private static volatile float clickPulseY = 0.5f;
+    private static volatile boolean overlayAttachedGlobal = false;
 
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private static final long CURSOR_IDLE_HIDE_MS = 15000L;
+    private static final long CURSOR_IDLE_HIDE_MS = 90000L;
+    private static final long CLICK_PULSE_DURATION_MS = 340L;
 
     // Scroll delta accumulator so 60Hz touchpad scroll frames become smooth system swipes
     private static final Object scrollLock = new Object();
@@ -471,92 +485,143 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private static double pendingScrollY = 0;
     private static boolean scrollScheduled = false;
 
-    private WindowManager windowManager;
-    private CursorOverlayView cursorView;
-    private WindowManager.LayoutParams cursorParams;
+    private WindowManager overlayWindowManager;
+    private FullScreenCursorView cursorView;
     private boolean overlayAttached = false;
-    private int hotspotPx = 12;
 
     private final Runnable hideCursorRunnable = () -> {
-        if (cursorView != null) {
+        if (!peerConnected && !dragLocked && cursorView != null) {
             cursorView.setVisibility(View.INVISIBLE);
         }
     };
 
-    private final Runnable clearClickPulseRunnable = () -> {
-        clickPulse = false;
-        if (cursorView != null) {
-            cursorView.invalidate();
-        }
-    };
-
-    private static class CursorOverlayView extends View {
+    private static class FullScreenCursorView extends View {
         private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint facetPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint outerRimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint lightRimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path arrowPath = new Path();
+        private final Path leftFacetPath = new Path();
         private final float density;
 
-        CursorOverlayView(Context context) {
+        FullScreenCursorView(Context context) {
             super(context);
             this.density = context.getResources().getDisplayMetrics().density;
 
             fillPaint.setStyle(Paint.Style.FILL);
-            strokePaint.setStyle(Paint.Style.STROKE);
-            strokePaint.setStrokeCap(Paint.Cap.ROUND);
-            strokePaint.setStrokeJoin(Paint.Join.ROUND);
+            facetPaint.setStyle(Paint.Style.FILL);
+
+            outerRimPaint.setStyle(Paint.Style.STROKE);
+            outerRimPaint.setStrokeCap(Paint.Cap.ROUND);
+            outerRimPaint.setStrokeJoin(Paint.Join.ROUND);
+
+            lightRimPaint.setStyle(Paint.Style.STROKE);
+            lightRimPaint.setStrokeCap(Paint.Cap.ROUND);
+            lightRimPaint.setStrokeJoin(Paint.Join.ROUND);
+
             ringPaint.setStyle(Paint.Style.STROKE);
+            dotPaint.setStyle(Paint.Style.FILL);
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            float d = density;
-            float ox = 5f * d;
-            float oy = 5f * d;
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) return;
 
+            float d = density;
+            float tipX = Math.max(2f, Math.min(w - 2f, cursorX * w));
+            float tipY = Math.max(2f, Math.min(h - 2f, cursorY * h));
+
+            // 1. Animated dark-green click / tap ripple ring at the exact pointer tip
+            long now = SystemClock.uptimeMillis();
+            long elapsed = now - clickPulseStartMs;
+            if (elapsed >= 0 && elapsed < CLICK_PULSE_DURATION_MS) {
+                float progress = elapsed / (float) CLICK_PULSE_DURATION_MS;
+                float pulseCenterX = Math.max(2f, Math.min(w - 2f, clickPulseX * w));
+                float pulseCenterY = Math.max(2f, Math.min(h - 2f, clickPulseY * h));
+                int alphaOuter = Math.max(0, Math.round((1f - progress) * 235f));
+                int alphaInner = Math.max(0, Math.round((1f - progress) * 190f));
+
+                ringPaint.setColor(Color.argb(alphaOuter, 6, 95, 70)); // Deep dark green #065F46
+                ringPaint.setStrokeWidth(3.2f * d);
+                canvas.drawCircle(pulseCenterX, pulseCenterY, (7f + progress * 25f) * d, ringPaint);
+
+                ringPaint.setColor(Color.argb(alphaInner, 16, 185, 129)); // Crisp emerald highlight #10B981
+                ringPaint.setStrokeWidth(1.6f * d);
+                canvas.drawCircle(pulseCenterX, pulseCenterY, (4f + progress * 17f) * d, ringPaint);
+
+                postInvalidateOnAnimation();
+            }
+
+            // 2. Drag-lock origin indicator + glowing active ring
+            if (dragLocked) {
+                float dsx = Math.max(2f, Math.min(w - 2f, dragStartX * w));
+                float dsy = Math.max(2f, Math.min(h - 2f, dragStartY * h));
+                ringPaint.setColor(Color.argb(180, 16, 185, 129));
+                ringPaint.setStrokeWidth(2.0f * d);
+                canvas.drawLine(dsx, dsy, tipX, tipY, ringPaint);
+                dotPaint.setColor(Color.rgb(6, 95, 70));
+                canvas.drawCircle(dsx, dsy, 5f * d, dotPaint);
+
+                ringPaint.setColor(Color.rgb(245, 158, 11));
+                ringPaint.setStrokeWidth(2.6f * d);
+                canvas.drawCircle(tipX, tipY, 10.5f * d, ringPaint);
+            }
+
+            // 3. Laser pointer mode
             if (laserMode) {
-                fillPaint.setColor(Color.argb(95, 239, 68, 68));
-                canvas.drawCircle(ox + 9f * d, oy + 9f * d, 11f * d, fillPaint);
-                fillPaint.setColor(Color.rgb(239, 68, 68));
-                canvas.drawCircle(ox + 9f * d, oy + 9f * d, 5.5f * d, fillPaint);
-                strokePaint.setColor(Color.WHITE);
-                strokePaint.setStrokeWidth(1.6f * d);
-                canvas.drawCircle(ox + 9f * d, oy + 9f * d, 5.5f * d, strokePaint);
+                dotPaint.setColor(Color.argb(95, 239, 68, 68));
+                canvas.drawCircle(tipX, tipY, 13f * d, dotPaint);
+                dotPaint.setColor(Color.rgb(239, 68, 68));
+                canvas.drawCircle(tipX, tipY, 6.2f * d, dotPaint);
+                lightRimPaint.setColor(Color.WHITE);
+                lightRimPaint.setStrokeWidth(1.8f * d);
+                canvas.drawCircle(tipX, tipY, 6.2f * d, lightRimPaint);
                 return;
             }
 
-            // Click pulse or drag-lock ring around pointer tip
-            if (clickPulse || dragLocked) {
-                ringPaint.setColor(dragLocked ? Color.rgb(245, 158, 11) : Color.rgb(16, 185, 129));
-                ringPaint.setStrokeWidth(2.4f * d);
-                canvas.drawCircle(ox, oy, (clickPulse ? 11f : 9f) * d, ringPaint);
-            }
-
-            // Crisp classic mouse arrow with AsafAir emerald trim
+            // 4. Bold, unmistakable DARK GREEN mouse cursor arrow (tip anchored at tipX, tipY)
             arrowPath.reset();
-            arrowPath.moveTo(ox, oy);
-            arrowPath.lineTo(ox, oy + 20f * d);
-            arrowPath.lineTo(ox + 5.2f * d, oy + 15.6f * d);
-            arrowPath.lineTo(ox + 9.2f * d, oy + 23.2f * d);
-            arrowPath.lineTo(ox + 12.2f * d, oy + 21.6f * d);
-            arrowPath.lineTo(ox + 8.3f * d, oy + 14.0f * d);
-            arrowPath.lineTo(ox + 14.8f * d, oy + 14.0f * d);
+            arrowPath.moveTo(tipX, tipY);
+            arrowPath.lineTo(tipX, tipY + 27.5f * d);
+            arrowPath.lineTo(tipX + 7.2f * d, tipY + 21.4f * d);
+            arrowPath.lineTo(tipX + 12.6f * d, tipY + 31.8f * d);
+            arrowPath.lineTo(tipX + 16.8f * d, tipY + 29.6f * d);
+            arrowPath.lineTo(tipX + 11.4f * d, tipY + 19.2f * d);
+            arrowPath.lineTo(tipX + 20.4f * d, tipY + 19.2f * d);
             arrowPath.close();
 
-            // Outer high-contrast dark outline
-            strokePaint.setColor(Color.argb(235, 6, 10, 14));
-            strokePaint.setStrokeWidth(3.2f * d);
-            canvas.drawPath(arrowPath, strokePaint);
+            // Subtle dark outer shadow rim so cursor pops over bright white apps
+            outerRimPaint.setColor(Color.argb(215, 2, 28, 20)); // Very deep forest-black #021C14
+            outerRimPaint.setStrokeWidth(4.4f * d);
+            canvas.drawPath(arrowPath, outerRimPaint);
 
-            // Inner white/emerald pointer fill
-            fillPaint.setColor(dragLocked ? Color.rgb(254, 243, 199) : Color.WHITE);
+            // Crisp mint-white contrast outline so dark green pops over pitch-black dark mode apps
+            lightRimPaint.setColor(dragLocked ? Color.rgb(254, 243, 199) : Color.rgb(236, 253, 245)); // #ECFDF5
+            lightRimPaint.setStrokeWidth(2.2f * d);
+            canvas.drawPath(arrowPath, lightRimPaint);
+
+            // Primary DARK GREEN cursor fill (#065F46 - rich dark emerald green)
+            fillPaint.setColor(dragLocked ? Color.rgb(4, 120, 87) : Color.rgb(6, 95, 70));
             canvas.drawPath(arrowPath, fillPaint);
 
-            // Crisp emerald inner accent border
-            strokePaint.setColor(dragLocked ? Color.rgb(245, 158, 11) : Color.rgb(16, 185, 129));
-            strokePaint.setStrokeWidth(1.3f * d);
-            canvas.drawPath(arrowPath, strokePaint);
+            // Subtle faceted inner highlight for razor-sharp pointer depth
+            leftFacetPath.reset();
+            leftFacetPath.moveTo(tipX + 1.1f * d, tipY + 2.4f * d);
+            leftFacetPath.lineTo(tipX + 1.1f * d, tipY + 24.4f * d);
+            leftFacetPath.lineTo(tipX + 7.2f * d, tipY + 19.6f * d);
+            leftFacetPath.lineTo(tipX + 9.2f * d, tipY + 17.5f * d);
+            leftFacetPath.close();
+            facetPaint.setColor(Color.rgb(4, 120, 87)); // #047857
+            canvas.drawPath(leftFacetPath, facetPaint);
+
+            // Tiny bright mint pinpoint dot right at the exact click tip for pinpoint targeting
+            dotPaint.setColor(Color.rgb(167, 243, 208)); // #A7F3D0
+            canvas.drawCircle(tipX + 0.8f * d, tipY + 0.8f * d, 1.5f * d, dotPaint);
         }
     }
 
@@ -564,7 +629,18 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
-        mainHandler.post(this::attachCursorOverlay);
+        mainHandler.post(() -> {
+            attachCursorOverlay();
+            triggerClickPulseInternal();
+        });
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (cursorView != null) {
+            cursorView.postInvalidateOnAnimation();
+        }
     }
 
     @Override
@@ -583,6 +659,7 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         if (instance == this) {
             instance = null;
         }
+        overlayAttachedGlobal = false;
         super.onDestroy();
     }
 
@@ -590,76 +667,178 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         return instance != null;
     }
 
-    private void attachCursorOverlay() {
-        if (overlayAttached) return;
-        try {
-            windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
-            if (windowManager == null) return;
+    public static boolean isCursorOverlayAttached() {
+        return instance != null && overlayAttachedGlobal;
+    }
 
-            float density = getResources().getDisplayMetrics().density;
-            int viewSizePx = Math.round(38f * density);
-            hotspotPx = Math.round(5f * density);
-
-            cursorView = new CursorOverlayView(this);
-            int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
-
-            cursorParams = new WindowManager.LayoutParams(
-                viewSizePx,
-                viewSizePx,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                flags,
-                PixelFormat.TRANSLUCENT
-            );
-            cursorParams.gravity = Gravity.TOP | Gravity.START;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                cursorParams.layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-            }
-
-            Point size = getRealScreenSize();
-            cursorParams.x = Math.round(cursorX * size.x) - hotspotPx;
-            cursorParams.y = Math.round(cursorY * size.y) - hotspotPx;
-
-            windowManager.addView(cursorView, cursorParams);
-            overlayAttached = true;
-            scheduleIdleHide();
-        } catch (Exception ignored) {
-            overlayAttached = false;
+    public static void ensureOverlayAttached() {
+        final TouchAirAccessibilityService svc = instance;
+        if (svc != null) {
+            mainHandler.post(() -> {
+                if (!svc.overlayAttached) {
+                    svc.attachCursorOverlay();
+                }
+                svc.showCursorOnMain(false);
+            });
         }
+    }
+
+    public static void showCursorTest() {
+        final TouchAirAccessibilityService svc = instance;
+        if (svc != null) {
+            mainHandler.post(() -> {
+                if (!svc.overlayAttached) {
+                    svc.attachCursorOverlay();
+                }
+                svc.showCursorOnMain(true);
+            });
+        }
+    }
+
+    public static void setPeerConnected(boolean connected) {
+        peerConnected = connected;
+        final TouchAirAccessibilityService svc = instance;
+        if (svc != null) {
+            mainHandler.post(() -> {
+                if (connected) {
+                    mainHandler.removeCallbacks(svc.hideCursorRunnable);
+                    if (!svc.overlayAttached) {
+                        svc.attachCursorOverlay();
+                    }
+                    svc.showCursorOnMain(true);
+                } else {
+                    svc.scheduleIdleHide();
+                }
+            });
+        }
+    }
+
+    private WindowManager.LayoutParams buildFullScreenOverlayParams(int windowType) {
+        int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            windowType,
+            flags,
+            PixelFormat.TRANSLUCENT
+        );
+        params.gravity = Gravity.TOP | Gravity.START;
+        params.x = 0;
+        params.y = 0;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            params.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+        return params;
+    }
+
+    private boolean tryAttachWithType(WindowManager wm, Context viewContext, int windowType) {
+        if (wm == null || viewContext == null) return false;
+        FullScreenCursorView candidate = new FullScreenCursorView(viewContext);
+        try {
+            wm.addView(candidate, buildFullScreenOverlayParams(windowType));
+            this.overlayWindowManager = wm;
+            this.cursorView = candidate;
+            this.overlayAttached = true;
+            overlayAttachedGlobal = true;
+            return true;
+        } catch (Exception ignored) {
+            try {
+                wm.removeViewImmediate(candidate);
+            } catch (Exception ignored2) {
+            }
+            return false;
+        }
+    }
+
+    private void attachCursorOverlay() {
+        if (overlayAttached && cursorView != null) {
+            overlayAttachedGlobal = true;
+            return;
+        }
+
+        // Strategy 1: Android 11+ (API 30+) official display-associated WindowContext with TYPE_ACCESSIBILITY_OVERLAY
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                DisplayManager dm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+                Display display = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+                if (display != null) {
+                    Context winCtx = createDisplayContext(display)
+                        .createWindowContext(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, null);
+                    WindowManager wm = (WindowManager) winCtx.getSystemService(Context.WINDOW_SERVICE);
+                    if (tryAttachWithType(wm, winCtx, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)) {
+                        scheduleIdleHide();
+                        return;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        // Strategy 2: Classic AccessibilityService WindowManager with TYPE_ACCESSIBILITY_OVERLAY (API 24-35)
+        try {
+            WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+            if (tryAttachWithType(wm, this, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)) {
+                scheduleIdleHide();
+                return;
+            }
+        } catch (Exception ignored) {
+        }
+
+        // Strategy 3: Automatic fallback to TYPE_APPLICATION_OVERLAY if user granted "Display over other apps"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Settings.canDrawOverlays(this)) {
+            try {
+                WindowManager wm = (WindowManager) getApplicationContext().getSystemService(Context.WINDOW_SERVICE);
+                if (tryAttachWithType(wm, getApplicationContext(), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)) {
+                    scheduleIdleHide();
+                    return;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        overlayAttached = false;
+        overlayAttachedGlobal = false;
     }
 
     private void detachCursorOverlay() {
         mainHandler.removeCallbacks(hideCursorRunnable);
-        mainHandler.removeCallbacks(clearClickPulseRunnable);
-        if (overlayAttached && windowManager != null && cursorView != null) {
+        if (overlayAttached && overlayWindowManager != null && cursorView != null) {
             try {
-                windowManager.removeView(cursorView);
+                overlayWindowManager.removeViewImmediate(cursorView);
             } catch (Exception ignored) {
             }
         }
         overlayAttached = false;
+        overlayAttachedGlobal = false;
         cursorView = null;
+        overlayWindowManager = null;
     }
 
     private void scheduleIdleHide() {
         mainHandler.removeCallbacks(hideCursorRunnable);
-        mainHandler.postDelayed(hideCursorRunnable, CURSOR_IDLE_HIDE_MS);
+        if (!peerConnected && !dragLocked) {
+            mainHandler.postDelayed(hideCursorRunnable, CURSOR_IDLE_HIDE_MS);
+        }
     }
 
     private Point getRealScreenSize() {
-        if (windowManager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Rect bounds = windowManager.getMaximumWindowMetrics().getBounds();
+        WindowManager wm = overlayWindowManager != null
+            ? overlayWindowManager
+            : (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+        if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Rect bounds = wm.getMaximumWindowMetrics().getBounds();
             if (bounds.width() > 0 && bounds.height() > 0) {
                 return new Point(bounds.width(), bounds.height());
             }
         }
         DisplayMetrics dm = new DisplayMetrics();
-        if (windowManager != null) {
+        if (wm != null) {
             try {
-                windowManager.getDefaultDisplay().getRealMetrics(dm);
+                wm.getDefaultDisplay().getRealMetrics(dm);
                 if (dm.widthPixels > 0 && dm.heightPixels > 0) {
                     return new Point(dm.widthPixels, dm.heightPixels);
                 }
@@ -670,29 +849,64 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         return new Point(Math.max(1, fallback.widthPixels), Math.max(1, fallback.heightPixels));
     }
 
-    private void refreshCursorOverlayPosition(boolean pulseClick) {
-        if (!overlayAttached) {
+    /**
+     * Converts normalized (0..1) cursor coordinates into EXACT screen pixels matching the rendered cursor tip.
+     */
+    private float[] resolveCursorScreenPx(float normX, float normY) {
+        FullScreenCursorView view = cursorView;
+        if (view != null && view.getWidth() > 0 && view.getHeight() > 0) {
+            int[] loc = new int[2];
+            view.getLocationOnScreen(loc);
+            float px = loc[0] + Math.max(2f, Math.min(view.getWidth() - 2f, normX * view.getWidth()));
+            float py = loc[1] + Math.max(2f, Math.min(view.getHeight() - 2f, normY * view.getHeight()));
+            return new float[]{px, py};
+        }
+        Point size = getRealScreenSize();
+        float px = Math.max(2f, Math.min(size.x - 2f, normX * size.x));
+        float py = Math.max(2f, Math.min(size.y - 2f, normY * size.y));
+        return new float[]{px, py};
+    }
+
+    private void triggerClickPulseInternal() {
+        clickPulseX = cursorX;
+        clickPulseY = cursorY;
+        clickPulseStartMs = SystemClock.uptimeMillis();
+        if (cursorView != null) {
+            cursorView.postInvalidateOnAnimation();
+        }
+    }
+
+    private void showCursorOnMain(boolean pulseClick) {
+        if (!overlayAttached || cursorView == null) {
             attachCursorOverlay();
         }
-        if (!overlayAttached || windowManager == null || cursorView == null || cursorParams == null) return;
-
-        Point size = getRealScreenSize();
-        cursorParams.x = Math.round(cursorX * size.x) - hotspotPx;
-        cursorParams.y = Math.round(cursorY * size.y) - hotspotPx;
+        if (!overlayAttached || cursorView == null) return;
         if (cursorView.getVisibility() != View.VISIBLE) {
             cursorView.setVisibility(View.VISIBLE);
         }
-        try {
-            windowManager.updateViewLayout(cursorView, cursorParams);
-        } catch (Exception ignored) {
-        }
         if (pulseClick) {
-            clickPulse = true;
-            mainHandler.removeCallbacks(clearClickPulseRunnable);
-            mainHandler.postDelayed(clearClickPulseRunnable, 180);
+            triggerClickPulseInternal();
+        } else {
+            cursorView.postInvalidateOnAnimation();
         }
-        cursorView.invalidate();
         scheduleIdleHide();
+    }
+
+    /**
+     * Fast path for 60-120fps cursor movement: redraws the full-screen canvas directly without
+     * spamming WindowManager.updateViewLayout() IPC calls.
+     */
+    private void notifyCursorMovedFast() {
+        FullScreenCursorView view = cursorView;
+        if (overlayAttached && view != null && view.getVisibility() == View.VISIBLE) {
+            view.postInvalidate();
+            if (!peerConnected && !dragLocked) {
+                mainHandler.removeCallbacks(hideCursorRunnable);
+                mainHandler.postDelayed(hideCursorRunnable, CURSOR_IDLE_HIDE_MS);
+            }
+        } else {
+            mainHandler.post(() -> showCursorOnMain(false));
+        }
     }
 
     public static void updateCursor(float normX, float normY) {
@@ -700,7 +914,7 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         cursorY = Math.max(0.005f, Math.min(0.995f, normY));
         final TouchAirAccessibilityService svc = instance;
         if (svc != null) {
-            mainHandler.post(() -> svc.refreshCursorOverlayPosition(false));
+            svc.notifyCursorMovedFast();
         }
     }
 
@@ -709,7 +923,7 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         cursorY = (float) Math.max(0.005, Math.min(0.995, cursorY + dy / 360.0));
         final TouchAirAccessibilityService svc = instance;
         if (svc != null) {
-            mainHandler.post(() -> svc.refreshCursorOverlayPosition(false));
+            svc.notifyCursorMovedFast();
         }
     }
 
@@ -832,45 +1046,45 @@ public class TouchAirAccessibilityService extends AccessibilityService {
                     break;
                 case "toggle_laser":
                     laserMode = !laserMode;
-                    svc.refreshCursorOverlayPosition(false);
+                    svc.showCursorOnMain(false);
                     break;
                 case "drag_lock":
                     if (!dragLocked) {
                         dragLocked = true;
                         dragStartX = cursorX;
                         dragStartY = cursorY;
-                        svc.refreshCursorOverlayPosition(true);
+                        svc.showCursorOnMain(true);
                     } else {
                         dragLocked = false;
                         svc.performSwipe(dragStartX, dragStartY, cursorX, cursorY, 340);
-                        svc.refreshCursorOverlayPosition(true);
+                        svc.showCursorOnMain(true);
                     }
                     break;
                 case "left_click":
                     if (dragLocked) {
                         dragLocked = false;
                         svc.performSwipe(dragStartX, dragStartY, cursorX, cursorY, 340);
-                        svc.refreshCursorOverlayPosition(true);
+                        svc.showCursorOnMain(true);
                     } else {
-                        svc.refreshCursorOverlayPosition(true);
-                        svc.performTapAtCursor(55);
+                        svc.showCursorOnMain(true);
+                        svc.performTapAtCursor(42);
                     }
                     break;
                 case "double_click":
-                    svc.refreshCursorOverlayPosition(true);
+                    svc.showCursorOnMain(true);
                     svc.performDoubleTapAtCursor();
                     break;
                 case "right_click":
                     // Long press at cursor opens context menus across Android apps
-                    svc.refreshCursorOverlayPosition(true);
+                    svc.showCursorOnMain(true);
                     svc.performTapAtCursor(550);
                     break;
                 case "zoom_in":
-                    svc.refreshCursorOverlayPosition(true);
+                    svc.showCursorOnMain(true);
                     svc.performPinchZoom(true);
                     break;
                 case "zoom_out":
-                    svc.refreshCursorOverlayPosition(true);
+                    svc.showCursorOnMain(true);
                     svc.performPinchZoom(false);
                     break;
                 case "scroll_up":
@@ -902,8 +1116,9 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private void dispatchScrollAtCursor(double accX, double accY) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
         Point size = getRealScreenSize();
-        float cx = Math.max(size.x * 0.12f, Math.min(size.x * 0.88f, cursorX * size.x));
-        float cy = Math.max(size.y * 0.18f, Math.min(size.y * 0.82f, cursorY * size.y));
+        float[] pt = resolveCursorScreenPx(cursorX, cursorY);
+        float cx = Math.max(size.x * 0.12f, Math.min(size.x * 0.88f, pt[0]));
+        float cy = Math.max(size.y * 0.18f, Math.min(size.y * 0.82f, pt[1]));
 
         float distX;
         float distY;
@@ -931,11 +1146,9 @@ public class TouchAirAccessibilityService extends AccessibilityService {
 
     private void performTapAtCursor(long durationMs) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
-        Point size = getRealScreenSize();
-        float px = Math.max(2f, Math.min(size.x - 2f, cursorX * size.x));
-        float py = Math.max(2f, Math.min(size.y - 2f, cursorY * size.y));
+        float[] pt = resolveCursorScreenPx(cursorX, cursorY);
         Path path = new Path();
-        path.moveTo(px, py);
+        path.moveTo(pt[0], pt[1]);
         GestureDescription.Builder builder = new GestureDescription.Builder();
         builder.addStroke(new GestureDescription.StrokeDescription(path, 0, durationMs));
         dispatchGesture(builder.build(), null, null);
@@ -943,24 +1156,23 @@ public class TouchAirAccessibilityService extends AccessibilityService {
 
     private void performDoubleTapAtCursor() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
-        Point size = getRealScreenSize();
-        float px = Math.max(2f, Math.min(size.x - 2f, cursorX * size.x));
-        float py = Math.max(2f, Math.min(size.y - 2f, cursorY * size.y));
+        float[] pt = resolveCursorScreenPx(cursorX, cursorY);
         Path p1 = new Path();
-        p1.moveTo(px, py);
+        p1.moveTo(pt[0], pt[1]);
         Path p2 = new Path();
-        p2.moveTo(px, py);
+        p2.moveTo(pt[0], pt[1]);
         GestureDescription.Builder builder = new GestureDescription.Builder();
-        builder.addStroke(new GestureDescription.StrokeDescription(p1, 0, 45));
-        builder.addStroke(new GestureDescription.StrokeDescription(p2, 110, 45));
+        builder.addStroke(new GestureDescription.StrokeDescription(p1, 0, 40));
+        builder.addStroke(new GestureDescription.StrokeDescription(p2, 105, 40));
         dispatchGesture(builder.build(), null, null);
     }
 
     private void performPinchZoom(boolean zoomIn) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
         Point size = getRealScreenSize();
-        float cx = Math.max(size.x * 0.25f, Math.min(size.x * 0.75f, cursorX * size.x));
-        float cy = Math.max(size.y * 0.25f, Math.min(size.y * 0.75f, cursorY * size.y));
+        float[] pt = resolveCursorScreenPx(cursorX, cursorY);
+        float cx = Math.max(size.x * 0.25f, Math.min(size.x * 0.75f, pt[0]));
+        float cy = Math.max(size.y * 0.25f, Math.min(size.y * 0.75f, pt[1]));
         float near = Math.min(size.x, size.y) * 0.05f;
         float far = Math.min(size.x, size.y) * 0.20f;
 
@@ -983,18 +1195,15 @@ public class TouchAirAccessibilityService extends AccessibilityService {
 
     private void performSwipe(float x1, float y1, float x2, float y2, long durationMs) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
-        Point size = getRealScreenSize();
-        float sx = Math.max(8f, Math.min(size.x - 8f, x1 * size.x));
-        float sy = Math.max(8f, Math.min(size.y - 8f, y1 * size.y));
-        float ex = Math.max(8f, Math.min(size.x - 8f, x2 * size.x));
-        float ey = Math.max(8f, Math.min(size.y - 8f, y2 * size.y));
-        if (Math.hypot(ex - sx, ey - sy) < 4f) {
-            performTapAtCursor(55);
+        float[] p1 = resolveCursorScreenPx(x1, y1);
+        float[] p2 = resolveCursorScreenPx(x2, y2);
+        if (Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) < 4f) {
+            performTapAtCursor(42);
             return;
         }
         Path path = new Path();
-        path.moveTo(sx, sy);
-        path.lineTo(ex, ey);
+        path.moveTo(p1[0], p1[1]);
+        path.lineTo(p2[0], p2[1]);
         GestureDescription.Builder builder = new GestureDescription.Builder();
         builder.addStroke(new GestureDescription.StrokeDescription(path, 0, durationMs));
         dispatchGesture(builder.build(), null, null);
@@ -1003,7 +1212,7 @@ public class TouchAirAccessibilityService extends AccessibilityService {
 `;
 
   fs.writeFileSync(path.join(packageDir, 'TouchAirAccessibilityService.java'), serviceCode, 'utf8');
-  console.log('Created TouchAirAccessibilityService.java (system-wide floating cursor + full Android gestures).');
+  console.log('Created TouchAirAccessibilityService.java (full-screen dark green cursor overlay + exact Android gestures).');
 }
 
 function writeLanTransportJava(packageDir, packageLine) {
@@ -1234,6 +1443,7 @@ public class TouchAirLanTransport {
         stopServer();
         serverRunning = true;
         acquireMulticastLock();
+        TouchAirAccessibilityService.ensureOverlayAttached();
 
         new Thread(() -> {
             try {
@@ -1321,6 +1531,7 @@ public class TouchAirLanTransport {
                 if (peer != null) {
                     serverPeers.remove(peer);
                     peer.closeQuietly();
+                    TouchAirAccessibilityService.setPeerConnected(!serverPeers.isEmpty());
                     emitHostPeers();
                 }
             }
@@ -1359,6 +1570,8 @@ public class TouchAirLanTransport {
                 joined.put("peers", buildPeersJsonArray());
                 peer.sendLine(joined.toString());
 
+                // Immediately reveal and keep the dark green cursor alive while a controller is paired
+                TouchAirAccessibilityService.setPeerConnected(true);
                 emitHostPeers();
                 return;
             }
@@ -1448,6 +1661,7 @@ public class TouchAirLanTransport {
 
     public synchronized void stopServer() {
         serverRunning = false;
+        TouchAirAccessibilityService.setPeerConnected(false);
         releaseMulticastLock();
         if (serverSocket != null) {
             try { serverSocket.close(); } catch (Exception ignored) {}
@@ -1845,6 +2059,13 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onResume() {
+        super.onResume();
+        // Re-check and attach the dark green system-wide cursor if user returned from Accessibility / Overlay settings
+        TouchAirAccessibilityService.ensureOverlayAttached();
+    }
+
+    @Override
     public void onPause() {
         super.onPause();
         // Keep WebView JS timers & camera MediaPipe hand tracking active when running in background
@@ -1891,6 +2112,38 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public boolean isAccessibilityEnabled() {
             return TouchAirAccessibilityService.isServiceActive();
+        }
+
+        @JavascriptInterface
+        public boolean isCursorOverlayAttached() {
+            return TouchAirAccessibilityService.isCursorOverlayAttached();
+        }
+
+        @JavascriptInterface
+        public boolean canDrawOverlays() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                return Settings.canDrawOverlays(getApplicationContext());
+            }
+            return true;
+        }
+
+        @JavascriptInterface
+        public void openOverlaySettings() {
+            runOnUiThread(() -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    Intent intent = new Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + getPackageName())
+                    );
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(intent);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void showCursorTest() {
+            TouchAirAccessibilityService.showCursorTest();
         }
 
         @JavascriptInterface

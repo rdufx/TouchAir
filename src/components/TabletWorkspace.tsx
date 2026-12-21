@@ -450,11 +450,11 @@ export function TabletWorkspace({
                   left: `${clickPulse.x * 100}%`,
                   top: `${clickPulse.y * 100}%`,
                 }}
-                className="absolute -translate-x-1/2 -translate-y-1/2 w-10 h-10 rounded-full border-2 border-blue-500 opacity-75 pointer-events-none animate-ping"
+                className="absolute -translate-x-1/2 -translate-y-1/2 w-11 h-11 rounded-full border-2 border-emerald-800 dark:border-emerald-500 opacity-85 pointer-events-none animate-ping"
               />
             )}
 
-            {/* Virtual Hardware Cursor / Laser Pointer */}
+            {/* Virtual Hardware Cursor / Laser Pointer (Dark Green AsafAir Cursor) */}
             <div
               style={{
                 left: `${cursor.x * 100}%`,
@@ -466,19 +466,30 @@ export function TabletWorkspace({
                 <div className="-translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full bg-red-500 ring-4 ring-red-500/35 shadow-lg" />
               ) : (
                 <svg
-                  width="24"
-                  height="24"
-                  viewBox="0 0 24 24"
+                  width="30"
+                  height="34"
+                  viewBox="0 0 26 30"
                   fill="none"
-                  className="-translate-x-1 -translate-y-1 drop-shadow-md"
+                  className="-translate-x-[2px] -translate-y-[2px] drop-shadow-[0_2px_4px_rgba(2,28,20,0.65)]"
                 >
+                  {cursor.dragLocked && (
+                    <circle
+                      cx="3"
+                      cy="3"
+                      r="8"
+                      stroke="#F59E0B"
+                      strokeWidth="2"
+                      fill="none"
+                    />
+                  )}
                   <path
-                    d="M4 3L19 12.2L12.2 13.7L9.3 20.5L4 3Z"
-                    fill={cursor.dragLocked ? '#F59E0B' : '#2563EB'}
-                    stroke="#FFFFFF"
-                    strokeWidth="1.8"
+                    d="M3 2L3 24.5L9.1 19.3L13.7 28L17.2 26.2L12.6 17.5L20.2 17.5L3 2Z"
+                    fill={cursor.dragLocked ? '#047857' : '#065F46'}
+                    stroke={cursor.dragLocked ? '#FEF3C7' : '#ECFDF5'}
+                    strokeWidth="2"
                     strokeLinejoin="round"
                   />
+                  <circle cx="3.6" cy="3.6" r="1.2" fill="#A7F3D0" />
                 </svg>
               )}
             </div>

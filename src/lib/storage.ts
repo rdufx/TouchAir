@@ -36,6 +36,10 @@ interface TouchAirAndroidBridge {
   onScrollDelta?: (dx: number, dy: number) => void;
   onTextInput?: (text: string) => void;
   isAccessibilityEnabled?: () => boolean;
+  isCursorOverlayAttached?: () => boolean;
+  canDrawOverlays?: () => boolean;
+  openOverlaySettings?: () => void;
+  showCursorTest?: () => void;
   openAccessibilitySettings?: () => void;
   openAppDetailsSettings?: () => void;
   getLocalIp?: () => string;
@@ -324,6 +328,54 @@ export function isAndroidAccessibilityEnabled(): boolean {
     // ignore
   }
   return false;
+}
+
+export function isAndroidCursorOverlayAttached(): boolean {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.isCursorOverlayAttached === 'function') {
+      return Boolean(bridge.isCursorOverlayAttached());
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export function canAndroidDrawOverlays(): boolean {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.canDrawOverlays === 'function') {
+      return Boolean(bridge.canDrawOverlays());
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export function openAndroidOverlaySettings(): boolean {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.openOverlaySettings === 'function') {
+      bridge.openOverlaySettings();
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export function showAndroidCursorTest(): void {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.showCursorTest === 'function') {
+      bridge.showCursorTest();
+    }
+  } catch {
+    // ignore
+  }
 }
 
 export function openAndroidAccessibilitySettings(): boolean {

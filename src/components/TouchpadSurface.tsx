@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Keyboard,
   Lock,
@@ -75,6 +75,41 @@ export function TouchpadSurface({
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [keyboardText, setKeyboardText] = useState('');
   const feedbackTimerRef = useRef<number | null>(null);
+  const pendingDeltaRef = useRef<{ dx: number; dy: number; rafId: number | null }>({
+    dx: 0,
+    dy: 0,
+    rafId: null,
+  });
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+      if (pendingDeltaRef.current.rafId !== null) {
+        window.cancelAnimationFrame(pendingDeltaRef.current.rafId);
+      }
+    };
+  }, []);
+
+  const queueCursorDelta = useCallback(
+    (dx: number, dy: number) => {
+      const pending = pendingDeltaRef.current;
+      pending.dx += dx;
+      pending.dy += dy;
+      if (pending.rafId === null) {
+        pending.rafId = window.requestAnimationFrame(() => {
+          const sendDx = pending.dx;
+          const sendDy = pending.dy;
+          pending.dx = 0;
+          pending.dy = 0;
+          pending.rafId = null;
+          if (Math.abs(sendDx) > 0.05 || Math.abs(sendDy) > 0.05) {
+            onCursorDelta(sendDx, sendDy, 'touchpad');
+          }
+        });
+      }
+    },
+    [onCursorDelta]
+  );
 
   const showFeedback = useCallback((text: string) => {
     setFeedbackBanner(text);
@@ -196,7 +231,7 @@ export function TouchpadSurface({
       const accel = 1 + Math.min(0.85, speed * 0.035);
       const scale = settings.touchpad.sensitivity * accel;
       if (Math.abs(rawDx) > 0.15 || Math.abs(rawDy) > 0.15) {
-        onCursorDelta(rawDx * scale, rawDy * scale, 'touchpad');
+        queueCursorDelta(rawDx * scale, rawDy * scale);
       }
     } else if (count === 2) {
       const centroid = getCentroid(map);
@@ -332,7 +367,7 @@ export function TouchpadSurface({
         {/* Active Gesture Feedback */}
         {feedbackBanner && (
           <div className="absolute inset-x-0 top-12 flex justify-center px-4 pointer-events-none">
-            <div className="px-3.5 py-1.5 rounded-xl bg-slate-900/90 dark:bg-blue-600/95 text-white text-xs font-medium shadow-sm">
+            <div className="px-3.5 py-1.5 rounded-xl bg-emerald-900/95 text-emerald-50 border border-emerald-600/50 text-xs font-medium shadow-sm">
               {feedbackBanner}
             </div>
           </div>
@@ -346,9 +381,9 @@ export function TouchpadSurface({
               style={{
                 transform: `translate3d(${pt.x - 28}px, ${pt.y - 28}px, 0)`,
               }}
-              className="absolute top-0 left-0 w-14 h-14 rounded-full border-2 border-blue-500 bg-blue-500/15 pointer-events-none flex items-center justify-center transition-none"
+              className="absolute top-0 left-0 w-14 h-14 rounded-full border-2 border-emerald-700 bg-emerald-700/15 pointer-events-none flex items-center justify-center transition-none"
             >
-              <span className="text-[11px] font-mono font-semibold text-blue-600 dark:text-blue-300">
+              <span className="text-[11px] font-mono font-semibold text-emerald-800 dark:text-emerald-300">
                 {idx + 1}
               </span>
             </div>
