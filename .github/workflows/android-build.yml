@@ -58,7 +58,7 @@ jobs:
           # Accept SDK licenses safely without triggering SIGPIPE under pipefail
           (set +o pipefail; yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true)
 
-          # Install exact packages required by Capacitor 7.6 (compileSdk 35 / AGP 8.7.2) and build-apk.sh (apksigner)
+          # Install exact packages required by Capacitor 7.6 (compileSdk 35 / AGP 8.7.2) and apksigner
           "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --install \
             "platform-tools" \
             "platforms;android-35" \
@@ -69,14 +69,70 @@ jobs:
           test -x "${SDK_ROOT}/build-tools/35.0.0/apksigner"
           echo "Android SDK packages verified successfully."
 
-      - name: Build & verify Android APK
+      - name: Install dependencies and verify Capacitor
+        shell: bash
         run: |
-          chmod +x scripts/build-apk.sh
-          bash scripts/build-apk.sh --clean
+          set -euo pipefail
+          npm install --no-audit --no-fund
+
+          # Ensure Capacitor core, CLI, and Android platform packages are installed and aligned on v7
+          if ! node -e "require.resolve('@capacitor/core/package.json'); require.resolve('@capacitor/cli/package.json'); require.resolve('@capacitor/android/package.json');" >/dev/null 2>&1; then
+            npm install --no-audit --no-fund @capacitor/core@^7.6.9 @capacitor/cli@^7.6.9 @capacitor/android@^7.6.9
+          fi
+
+          npx cap --version
+
+      - name: Build web assets and bundle local MediaPipe WASM
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run build
+          test -f dist/index.html
+          test -d dist/mediapipe/wasm
+          echo "Web assets and MediaPipe WASM verified."
+
+      - name: Add, sync, and configure Capacitor Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+          node scripts/configure-android.mjs
+
+          test -f android/app/src/main/AndroidManifest.xml
+          test -f android/app/src/main/java/com/touchair/pad/MainActivity.java
+          test -f android/app/src/main/java/com/touchair/pad/TouchAirAccessibilityService.java
+          test -f android/app/src/main/res/xml/touchair_accessibility_service.xml
+          echo "Capacitor Android project configured successfully."
+
+      - name: Build and verify Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          pushd android >/dev/null
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+          popd >/dev/null
+
+          SRC_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -f "${SRC_APK}"
+
+          mkdir -p release
+          cp "${SRC_APK}" release/TouchAir-debug.apk
+
+          APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+          if [[ -x "${APKSIGNER}" ]]; then
+            "${APKSIGNER}" verify --print-certs release/TouchAir-debug.apk
+            echo "APK signature verified successfully."
+          fi
+
+          ls -lh release/TouchAir-debug.apk
 
       - name: Upload TouchAir Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: TouchAir-debug-apk
           path: release/TouchAir-debug.apk
+          if-no-files-found: error
           retention-days: 30

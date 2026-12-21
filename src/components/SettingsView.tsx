@@ -710,17 +710,17 @@ export function SettingsView({
 
             <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] p-5 space-y-3.5">
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                GitHub Actions ve Bash ile Android APK Derleme
+                GitHub Actions ile Android APK Derleme
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                Proje kararlı Capacitor 7 Android altyapısı, yerel MediaPipe WASM paketlemesi ve otomatik imzalı APK
-                üreten bash betiği ile yapılandırılmıştır.
+                Tüm Android SDK, Capacitor 7.6 kurulumu, yerel MediaPipe WASM paketlemesi, Gradle derlemesi ve imza
+                doğrulaması tek bir GitHub Actions iş akışı dosyasında toplanmıştır.
               </p>
               <div className="space-y-2 text-xs">
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
-                  <div className="font-semibold text-slate-900 dark:text-slate-100">1. Tek Komut APK Betiği</div>
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">1. Capacitor Yapılandırması</div>
                   <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    bash scripts/build-apk.sh → release/TouchAir-debug.apk
+                    capacitor.config.json · com.touchair.pad · webDir: dist
                   </div>
                 </div>
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
@@ -732,7 +732,7 @@ export function SettingsView({
                   </div>
                 </div>
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
-                  <div className="font-semibold text-slate-900 dark:text-slate-100">3. GitHub Actions İş Akışı</div>
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">3. Tek Dosya GitHub Actions İş Akışı</div>
                   <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                     .github/workflows/android-build.yml → Actions → TouchAir-debug-apk
                   </div>

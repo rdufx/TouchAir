@@ -7,7 +7,6 @@ const manifestPath = path.join(appMainDir, 'AndroidManifest.xml');
 const resDir = path.join(appMainDir, 'res');
 const javaSrcRoot = path.join(appMainDir, 'java');
 const variablesGradlePath = path.join(androidRoot, 'variables.gradle');
-const appBuildGradlePath = path.join(androidRoot, 'app', 'build.gradle');
 
 function findMainActivity(dir) {
   if (!fs.existsSync(dir)) return null;
@@ -25,42 +24,12 @@ function findMainActivity(dir) {
 
 function ensureVariablesGradle() {
   if (!fs.existsSync(variablesGradlePath)) return;
-  let content = fs.readFileSync(variablesGradlePath, 'utf8');
+  const content = fs.readFileSync(variablesGradlePath, 'utf8');
   // AccessibilityService.dispatchGesture requires minSdkVersion >= 24 (Android 7.0)
   const updated = content.replace(/minSdkVersion\s*=\s*\d+/, 'minSdkVersion = 24');
   if (updated !== content) {
     fs.writeFileSync(variablesGradlePath, updated, 'utf8');
     console.log('Set minSdkVersion = 24 in android/variables.gradle (Android 7.0+).');
-  }
-}
-
-function ensureSigningConfig() {
-  if (!fs.existsSync(appBuildGradlePath)) return;
-  let gradle = fs.readFileSync(appBuildGradlePath, 'utf8');
-
-  // Ensure both v1 and v2 signing are enabled on debug builds for broad Android 7-16 install compatibility
-  if (!gradle.includes('TouchAir signing compatibility')) {
-    const signingBlock = `
-    // TouchAir signing compatibility
-    signingConfigs {
-        debug {
-            v1SigningEnabled true
-            v2SigningEnabled true
-        }
-    }
-`;
-    if (gradle.includes('buildTypes {')) {
-      gradle = gradle.replace('buildTypes {', `${signingBlock}\n    buildTypes {`);
-    }
-    // Make release build sign with debug keystore by default so --release APKs are always installable
-    if (!gradle.includes('signingConfig signingConfigs.debug')) {
-      gradle = gradle.replace(
-        /release\s*\{/,
-        'release {\n            signingConfig signingConfigs.debug'
-      );
-    }
-    fs.writeFileSync(appBuildGradlePath, gradle, 'utf8');
-    console.log('Configured APK v1+v2 signing in android/app/build.gradle.');
   }
 }
 
@@ -151,6 +120,8 @@ import android.content.Context;
 import android.graphics.Path;
 import android.media.AudioManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
@@ -159,6 +130,7 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private static volatile TouchAirAccessibilityService instance;
     private static volatile float cursorX = 0.5f;
     private static volatile float cursorY = 0.5f;
+    private static final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     @Override
     protected void onServiceConnected() {
@@ -222,60 +194,62 @@ public class TouchAirAccessibilityService extends AccessibilityService {
             }
         }
 
-        TouchAirAccessibilityService svc = instance;
+        final TouchAirAccessibilityService svc = instance;
         if (svc == null) return;
 
-        switch (action) {
-            case "home":
-                svc.performGlobalAction(GLOBAL_ACTION_HOME);
-                break;
-            case "back":
-                svc.performGlobalAction(GLOBAL_ACTION_BACK);
-                break;
-            case "recents":
-                svc.performGlobalAction(GLOBAL_ACTION_RECENTS);
-                break;
-            case "notifications":
-                svc.performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS);
-                break;
-            case "split_screen":
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    svc.performGlobalAction(GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN);
-                }
-                break;
-            case "screenshot":
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    svc.performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT);
-                }
-                break;
-            case "lock_screen":
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    svc.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
-                }
-                break;
-            case "left_click":
-                svc.performTapAtCursor(60);
-                break;
-            case "double_click":
-                svc.performTapAtCursor(50);
-                break;
-            case "scroll_up":
-                svc.performSwipe(0.5f, 0.35f, 0.5f, 0.72f, 220);
-                break;
-            case "scroll_down":
-                svc.performSwipe(0.5f, 0.72f, 0.5f, 0.35f, 220);
-                break;
-            case "slide_next":
-            case "next_tab":
-                svc.performSwipe(0.8f, 0.5f, 0.2f, 0.5f, 200);
-                break;
-            case "slide_prev":
-            case "prev_tab":
-                svc.performSwipe(0.2f, 0.5f, 0.8f, 0.5f, 200);
-                break;
-            default:
-                break;
-        }
+        mainHandler.post(() -> {
+            switch (action) {
+                case "home":
+                    svc.performGlobalAction(GLOBAL_ACTION_HOME);
+                    break;
+                case "back":
+                    svc.performGlobalAction(GLOBAL_ACTION_BACK);
+                    break;
+                case "recents":
+                    svc.performGlobalAction(GLOBAL_ACTION_RECENTS);
+                    break;
+                case "notifications":
+                    svc.performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS);
+                    break;
+                case "split_screen":
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        svc.performGlobalAction(GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN);
+                    }
+                    break;
+                case "screenshot":
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        svc.performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT);
+                    }
+                    break;
+                case "lock_screen":
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        svc.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
+                    }
+                    break;
+                case "left_click":
+                    svc.performTapAtCursor(60);
+                    break;
+                case "double_click":
+                    svc.performTapAtCursor(50);
+                    break;
+                case "scroll_up":
+                    svc.performSwipe(0.5f, 0.35f, 0.5f, 0.72f, 220);
+                    break;
+                case "scroll_down":
+                    svc.performSwipe(0.5f, 0.72f, 0.5f, 0.35f, 220);
+                    break;
+                case "slide_next":
+                case "next_tab":
+                    svc.performSwipe(0.8f, 0.5f, 0.2f, 0.5f, 200);
+                    break;
+                case "slide_prev":
+                case "prev_tab":
+                    svc.performSwipe(0.2f, 0.5f, 0.8f, 0.5f, 200);
+                    break;
+                default:
+                    break;
+            }
+        });
     }
 
     private static void dispatchMediaKey(AudioManager audio, int keyCode) {
@@ -325,52 +299,31 @@ function patchMainActivity() {
 
   writeAccessibilityServiceJava(packageDir, packageLine);
 
+  // Capacitor 7 built-in BridgeWebChromeClient already handles WebView VIDEO_CAPTURE
+  // camera permission requests natively via ActivityResultContracts.
   const patched = `${packageLine}
 
-import android.Manifest;
 import android.content.Intent;
-import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.webkit.JavascriptInterface;
-import android.webkit.PermissionRequest;
 import android.webkit.WebView;
-import androidx.core.app.ActivityCompat;
-import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
-import com.getcapacitor.BridgeWebChromeClient;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
-    private static final int CAMERA_PERMISSION_REQUEST_CODE = 1001;
-
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
-                != PackageManager.PERMISSION_GRANTED) {
-            ActivityCompat.requestPermissions(
-                this,
-                new String[]{Manifest.permission.CAMERA},
-                CAMERA_PERMISSION_REQUEST_CODE
-            );
-        }
-
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView webView = this.bridge.getWebView();
             webView.addJavascriptInterface(new TouchAirJsBridge(), "TouchAirAndroid");
-            webView.setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
-                @Override
-                public void onPermissionRequest(final PermissionRequest request) {
-                    runOnUiThread(() -> request.grant(request.getResources()));
-                }
-            });
         }
     }
 
-    private class TouchAirJsBridge {
+    public class TouchAirJsBridge {
         @JavascriptInterface
         public boolean isAccessibilityEnabled() {
             return TouchAirAccessibilityService.isServiceActive();
@@ -417,11 +370,10 @@ public class MainActivity extends BridgeActivity {
 `;
 
   fs.writeFileSync(mainActivityPath, patched, 'utf8');
-  console.log('Patched MainActivity.java with TouchAirAndroid JS bridge and WebView camera grant.');
+  console.log('Patched MainActivity.java with public TouchAirAndroid JS bridge.');
 }
 
 ensureVariablesGradle();
-ensureSigningConfig();
 writeAccessibilityResources();
 ensureManifestPermissionsAndService();
 patchMainActivity();
