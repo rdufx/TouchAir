@@ -2188,7 +2188,7 @@ public class AsafAirUpdater {
                         if (loc == null || loc.isEmpty()) {
                             throw new Exception("GitHub yönlendirmesi boş döndü.");
                         }
-                        currentUrl = loc;
+                        currentUrl = new URL(url, loc).toString();
                         redirects++;
                         continue;
                     }
@@ -2257,7 +2257,7 @@ public class AsafAirUpdater {
                         100,
                         finalFile.length(),
                         finalFile.length(),
-                        "APK indirildi. Kurulum için \"Bilinmeyen uygulamalara izin ver\" ayarını açın."
+                        "APK indirildi. Kurulum için 'Bilinmeyen uygulamalara izin ver' ayarını açın."
                     );
                     return;
                 }
@@ -2685,6 +2685,141 @@ public class MainActivity extends BridgeActivity {
   console.log('Patched MainActivity.java with AsafAir Tailscale/LAN + Camera Background Service + Accessibility + GitHub Auto-Updater JS bridge.');
 }
 
+function verifyGeneratedJavaFiles() {
+  const packageDir = path.dirname(findMainActivity(javaSrcRoot));
+  const javaFiles = fs.readdirSync(packageDir).filter((name) => name.endsWith('.java'));
+
+  for (const fileName of javaFiles) {
+    const filePath = path.join(packageDir, fileName);
+    const src = fs.readFileSync(filePath, 'utf8');
+
+    let i = 0;
+    let line = 1;
+    let braceDepth = 0;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let prevToken = '';
+    let prevWord = '';
+    const errors = [];
+    const allowedWordsBeforeString = new Set(['case', 'return', 'throw', 'yield']);
+
+    while (i < src.length) {
+      const ch = src[i];
+      const next = src[i + 1] || '';
+
+      if (ch === '\n') {
+        line++;
+        i++;
+        continue;
+      }
+      if (/\s/.test(ch)) {
+        i++;
+        continue;
+      }
+      if (ch === '/' && next === '/') {
+        while (i < src.length && src[i] !== '\n') i++;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        i += 2;
+        while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+          if (src[i] === '\n') line++;
+          i++;
+        }
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        if (prevToken === 'STRING' || (prevToken === 'IDENT' && !allowedWordsBeforeString.has(prevWord))) {
+          errors.push(`Line ${line}: unexpected string literal after ${prevToken} (${prevWord || '""'})`);
+        }
+        i++;
+        let closed = false;
+        while (i < src.length) {
+          if (src[i] === '\\') {
+            i += 2;
+            continue;
+          }
+          if (src[i] === '\n') {
+            errors.push(`Line ${line}: unterminated string literal`);
+            break;
+          }
+          if (src[i] === '"') {
+            closed = true;
+            i++;
+            break;
+          }
+          i++;
+        }
+        if (!closed) {
+          errors.push(`Line ${line}: unclosed string literal`);
+        }
+        prevToken = 'STRING';
+        prevWord = '';
+        continue;
+      }
+      if (ch === "'") {
+        i++;
+        while (i < src.length) {
+          if (src[i] === '\\') {
+            i += 2;
+            continue;
+          }
+          if (src[i] === '\n') {
+            errors.push(`Line ${line}: unterminated char literal`);
+            break;
+          }
+          if (src[i] === "'") {
+            i++;
+            break;
+          }
+          i++;
+        }
+        prevToken = 'CHAR';
+        prevWord = '';
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        if (prevToken === 'STRING') {
+          errors.push(`Line ${line}: unexpected identifier immediately after string literal (possible unescaped quote)`);
+        }
+        const start = i;
+        while (i < src.length && /[A-Za-z0-9_$]/.test(src[i])) i++;
+        prevWord = src.slice(start, i);
+        prevToken = 'IDENT';
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        while (i < src.length && /[0-9A-Za-z._]/.test(src[i])) i++;
+        prevToken = 'NUM';
+        prevWord = '';
+        continue;
+      }
+
+      if (ch === '{') braceDepth++;
+      else if (ch === '}') braceDepth--;
+      else if (ch === '(') parenDepth++;
+      else if (ch === ')') parenDepth--;
+      else if (ch === '[') bracketDepth++;
+      else if (ch === ']') bracketDepth--;
+
+      prevToken = ch;
+      prevWord = '';
+      i++;
+    }
+
+    if (braceDepth !== 0 || parenDepth !== 0 || bracketDepth !== 0) {
+      errors.push(`Unbalanced delimiters (braces=${braceDepth}, parens=${parenDepth}, brackets=${bracketDepth})`);
+    }
+
+    if (errors.length > 0) {
+      throw new Error(`Java syntax check failed in ${fileName}:\n  - ${errors.join('\n  - ')}`);
+    }
+  }
+
+  console.log(`Verified ${javaFiles.length} generated Java source files with 0 syntax/quote errors.`);
+}
+
 ensureVariablesGradle();
 ensureAppVersion();
 ensureFileProviderPaths();
@@ -2692,3 +2827,4 @@ installAndroidIcons();
 writeAccessibilityResources();
 ensureManifestPermissionsAndService();
 patchMainActivity();
+verifyGeneratedJavaFiles();
