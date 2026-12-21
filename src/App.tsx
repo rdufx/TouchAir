@@ -15,9 +15,13 @@ import { TouchpadSurface } from './components/TouchpadSurface';
 import { usePairingSocket } from './hooks/usePairingSocket';
 import {
   dispatchNativeActionBridge,
+  dispatchNativeCursorBridge,
   generateRoomCode,
+  isAndroidAccessibilityEnabled,
+  isAndroidNativeBridgeAvailable,
   loadSavedRoomCode,
   loadSettings,
+  openAndroidAccessibilitySettings,
   saveRoomCode,
   saveSettings,
 } from './lib/storage';
@@ -72,6 +76,21 @@ export default function App() {
   const [recentEvents, setRecentEvents] = useState<ExecutedActionEvent[]>([]);
   const [lastActionTick, setLastActionTick] = useState<ExecutedActionEvent | null>(null);
   const [incomingText, setIncomingText] = useState('');
+  const [isNativeAndroid] = useState(() => isAndroidNativeBridgeAvailable());
+  const [accessibilityActive, setAccessibilityActive] = useState(() => isAndroidAccessibilityEnabled());
+  const [accessibilityBannerDismissed, setAccessibilityBannerDismissed] = useState(false);
+
+  // Refresh native Android Accessibility status when user returns from System Settings
+  useEffect(() => {
+    if (!isNativeAndroid) return;
+    const refresh = () => setAccessibilityActive(isAndroidAccessibilityEnabled());
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [isNativeAndroid]);
 
   // Sync theme class on <html>
   useEffect(() => {
@@ -120,18 +139,22 @@ export default function App() {
   );
 
   const applyCursorDeltaLocally = useCallback((dx: number, dy: number) => {
-    setCursor((prev) => ({
-      ...prev,
-      x: Math.max(0.02, Math.min(0.98, prev.x + dx / 520)),
-      y: Math.max(0.03, Math.min(0.97, prev.y + dy / 360)),
-    }));
+    setCursor((prev) => {
+      const nextX = Math.max(0.02, Math.min(0.98, prev.x + dx / 520));
+      const nextY = Math.max(0.03, Math.min(0.97, prev.y + dy / 360));
+      dispatchNativeCursorBridge(nextX, nextY);
+      return { ...prev, x: nextX, y: nextY };
+    });
   }, []);
 
   const applyCursorAbsoluteLocally = useCallback((x: number, y: number) => {
+    const nextX = Math.max(0.02, Math.min(0.98, x));
+    const nextY = Math.max(0.03, Math.min(0.97, y));
+    dispatchNativeCursorBridge(nextX, nextY);
     setCursor((prev) => ({
       ...prev,
-      x: Math.max(0.02, Math.min(0.98, x)),
-      y: Math.max(0.03, Math.min(0.97, y)),
+      x: nextX,
+      y: nextY,
     }));
   }, []);
 
@@ -361,6 +384,34 @@ export default function App() {
             <span>{settings.theme === 'dark' ? 'Açık Tema' : 'Koyu Tema'}</span>
           </button>
         </div>
+
+        {/* Android APK Accessibility Prompt Banner (shown on Tablet Receiver if not yet granted) */}
+        {isNativeAndroid && role === 'tablet' && !accessibilityActive && !accessibilityBannerDismissed && (
+          <div className="mb-4 rounded-2xl bg-white dark:bg-[#16191F] border border-blue-500/40 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="text-xs text-slate-700 dark:text-slate-300">
+              <span className="font-semibold text-slate-900 dark:text-white">
+                Sistem geneli tablet kontrolü için Erişilebilirlik izni gerekli.
+              </span>{' '}
+              İzin verdiğinizde telefonunuz diğer tüm Android uygulamalarını da kontrol edebilir.
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => openAndroidAccessibilitySettings()}
+                className="min-h-[36px] px-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+              >
+                İzin Ver
+              </button>
+              <button
+                type="button"
+                onClick={() => setAccessibilityBannerDismissed(true)}
+                className="min-h-[36px] px-3 rounded-xl text-xs font-medium text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                Sonra
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* TAB 1: TOUCHPAD */}
         {activeTab === 'touchpad' && (

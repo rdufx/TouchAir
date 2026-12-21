@@ -1,20 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# TouchAir Android APK Derleme Betiği
+# TouchAir Android APK Derleme Betiği (Capacitor 7 + Otomatik İmza Doğrulama)
 # Kullanım:
-#   bash scripts/build-apk.sh            -> Debug APK üretir (release/TouchAir-debug.apk)
-#   bash scripts/build-apk.sh --release  -> Release APK üretir (imzasız veya gradle imzalı)
+#   bash scripts/build-apk.sh            -> İmzalı Debug APK (release/TouchAir-debug.apk)
+#   bash scripts/build-apk.sh --release  -> İmzalı Release APK (release/TouchAir-release.apk)
+#   bash scripts/build-apk.sh --clean    -> android/ klasörünü sıfırdan oluşturup Debug APK üretir
 
 BUILD_TYPE="debug"
-if [[ "${1:-}" == "--release" ]]; then
-  BUILD_TYPE="release"
-fi
+CLEAN_ANDROID=0
 
-echo "==> [1/6] Ortam kontrolleri yapılıyor..."
-command -v node >/dev/null 2>&1 || { echo "HATA: Node.js kurulu değil (Node 22+ gerekir)."; exit 1; }
+for arg in "$@"; do
+  case "$arg" in
+    --release) BUILD_TYPE="release" ;;
+    --clean) CLEAN_ANDROID=1 ;;
+  esac
+done
+
+echo "==> [1/7] Ortam kontrolleri yapılıyor..."
+command -v node >/dev/null 2>&1 || { echo "HATA: Node.js kurulu değil (Node 20 veya 22 gerekir)."; exit 1; }
 command -v npm >/dev/null 2>&1 || { echo "HATA: npm kurulu değil."; exit 1; }
 command -v java >/dev/null 2>&1 || { echo "HATA: Java (JDK 21) kurulu değil."; exit 1; }
+
+NODE_MAJOR=$(node -p "parseInt(process.versions.node.split('.')[0], 10)")
+if [[ "${NODE_MAJOR}" -lt 20 ]]; then
+  echo "HATA: Node.js 20+ gerekli (mevcut: $(node -v))."
+  exit 1
+fi
 
 if [[ -z "${ANDROID_HOME:-}" && -z "${ANDROID_SDK_ROOT:-}" ]]; then
   if [[ -d "${HOME}/Android/Sdk" ]]; then
@@ -24,38 +36,35 @@ if [[ -z "${ANDROID_HOME:-}" && -z "${ANDROID_SDK_ROOT:-}" ]]; then
     export ANDROID_HOME="${HOME}/Library/Android/sdk"
     export ANDROID_SDK_ROOT="${HOME}/Library/Android/sdk"
   else
-    echo "UYARI: ANDROID_HOME / ANDROID_SDK_ROOT tanımlı değil. Android SDK kurulu değilse Gradle başarısız olabilir."
+    echo "UYARI: ANDROID_HOME tanımlı değil. Android SDK kurulu değilse Gradle derlemesi başarısız olabilir."
   fi
 fi
 
-echo "==> [2/6] Bağımlılıklar yükleniyor..."
+echo "==> [2/7] Bağımlılıklar kuruluyor..."
 npm install --no-audit --no-fund
 
-CAP_VERSION=$(node -p "require('./package.json').dependencies['@capacitor/core'] || '^9.2.0'")
-if ! node -e "require.resolve('@capacitor/android')" >/dev/null 2>&1; then
-  echo "==> @capacitor/android (${CAP_VERSION}) yükleniyor..."
-  npm install --no-save --no-audit --no-fund "@capacitor/android@${CAP_VERSION}"
-fi
-
-echo "==> [3/6] Web arayüzü derleniyor (dist/)..."
+echo "==> [3/7] Web arayüzü ve yerel MediaPipe WASM dosyaları derleniyor (dist/)..."
 npm run build
 
-echo "==> [4/6] Capacitor Android projesi hazırlanıyor..."
+echo "==> [4/7] Capacitor Android projesi hazırlanıyor..."
+if [[ "${CLEAN_ANDROID}" -eq 1 && -d "android" ]]; then
+  rm -rf android
+fi
 if [[ ! -d "android" ]]; then
   npx cap add android
 fi
 npx cap sync android
 
-echo "==> [5/6] Android izinleri ve kamera WebView köprüsü uygulanıyor..."
+echo "==> [5/7] Kamera, Erişilebilirlik servisi ve imza yapılandırması uygulanıyor..."
 node scripts/configure-android.mjs
 
-echo "==> [6/6] Gradle ile APK derleniyor (${BUILD_TYPE})..."
+echo "==> [6/7] Gradle ile Android APK derleniyor (${BUILD_TYPE})..."
 pushd android >/dev/null
 chmod +x gradlew
 if [[ "${BUILD_TYPE}" == "release" ]]; then
-  ./gradlew assembleRelease
+  ./gradlew assembleRelease --no-daemon
 else
-  ./gradlew assembleDebug
+  ./gradlew assembleDebug --no-daemon
 fi
 popd >/dev/null
 
@@ -74,5 +83,20 @@ if [[ -z "${SRC_APK}" || ! -f "${SRC_APK}" ]]; then
 fi
 
 cp "${SRC_APK}" "${OUT_APK}"
+
+echo "==> [7/7] APK imzası doğrulanıyor..."
+SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+APKSIGNER=""
+if [[ -n "${SDK_ROOT}" && -d "${SDK_ROOT}/build-tools" ]]; then
+  APKSIGNER=$(find "${SDK_ROOT}/build-tools" -name "apksigner" -type f 2>/dev/null | sort -V | tail -n 1 || true)
+fi
+
+if [[ -n "${APKSIGNER}" && -x "${APKSIGNER}" ]]; then
+  "${APKSIGNER}" verify --print-certs "${OUT_APK}"
+  echo "İmza doğrulaması geçti."
+else
+  echo "Bilgi: apksigner bulunamadı, Gradle debug imza yapılandırması kullanıldı."
+fi
+
 echo ""
-echo "BAŞARILI! APK hazır: ${OUT_APK}"
+echo "BAŞARILI! Kurulabilir APK hazır: ${OUT_APK}"

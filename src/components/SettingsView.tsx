@@ -1,14 +1,22 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Check,
   Download,
+  ExternalLink,
   Hand,
   RotateCcw,
+  ShieldCheck,
   Smartphone,
   Tablet,
   Upload,
 } from 'lucide-react';
+import {
+  isAndroidAccessibilityEnabled,
+  isAndroidNativeBridgeAvailable,
+  openAndroidAccessibilitySettings,
+  openAndroidAppDetailsSettings,
+} from '../lib/storage';
 import {
   ACTION_CATALOG,
   DEFAULT_SETTINGS,
@@ -17,6 +25,7 @@ import {
   type ActionCategory,
   type ActionId,
   type AppSettings,
+  type CameraPerformanceMode,
   type CameraTrackingSettings,
   type HandGestureId,
   type TouchGestureId,
@@ -79,7 +88,31 @@ function CameraTuningBlock({
 }) {
   return (
     <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] p-4 sm:p-5 space-y-4">
-      <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{title}</h3>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{title}</h3>
+        <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
+          {(
+            [
+              { id: 'fast', label: 'Hızlı (320p)' },
+              { id: 'balanced', label: 'Dengeli (480p)' },
+              { id: 'quality', label: 'Yüksek (640p)' },
+            ] as Array<{ id: CameraPerformanceMode; label: string }>
+          ).map((mode) => (
+            <button
+              key={mode.id}
+              type="button"
+              onClick={() => onPatch({ performanceMode: mode.id })}
+              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                (cameraSettings.performanceMode ?? 'fast') === mode.id
+                  ? 'bg-white dark:bg-[#222732] text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              {mode.label}
+            </button>
+          ))}
+        </div>
+      </div>
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <label className="block">
@@ -179,7 +212,20 @@ export function SettingsView({
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [syncedNotice, setSyncedNotice] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
+  const [isNativeAndroid] = useState(() => isAndroidNativeBridgeAvailable());
+  const [accessibilityActive, setAccessibilityActive] = useState(() => isAndroidAccessibilityEnabled());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!isNativeAndroid) return;
+    const refresh = () => setAccessibilityActive(isAndroidAccessibilityEnabled());
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [isNativeAndroid]);
 
   const handleTouchMappingChange = (gid: TouchGestureId, action: ActionId) => {
     onChangeSettings({
@@ -616,33 +662,80 @@ export function SettingsView({
             </div>
           </div>
 
-          <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] p-5 space-y-3.5">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              GitHub Actions ile Android APK Derleme
-            </h3>
-            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-              Bu proje Capacitor Android altyapısı ve hazır GitHub Actions iş akışı ile yapılandırılmıştır. Kodu GitHub
-              deponuza gönderdiğinizde APK otomatik olarak derlenir ve indirilebilir Artifact olarak sunulur.
-            </p>
-            <div className="space-y-2 text-xs">
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
-                <div className="font-semibold text-slate-900 dark:text-slate-100">1. Capacitor Yapılandırması</div>
-                <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                  capacitor.config.ts · com.touchair.pad · webDir: dist
+          <div className="space-y-4">
+            {/* Android Accessibility Permission Card */}
+            <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] p-5 space-y-3.5">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-blue-500" />
+                    Android Erişilebilirlik İzni (Sistem Geneli Kontrol)
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
+                    Tabletinizde diğer uygulamaları (YouTube, Chrome, Ana Ekran) uzaktan kontrol etmek için Android
+                    Erişilebilirlik servisinin açık olması gerekir.
+                  </p>
                 </div>
+                <span className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
+                  {isNativeAndroid ? (accessibilityActive ? 'Etkin' : 'Kapalı') : 'Web Önizleme'}
+                </span>
               </div>
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
-                <div className="font-semibold text-slate-900 dark:text-slate-100">
-                  2. Otomatik İzin ve WebView Kamera Köprüsü
-                </div>
-                <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                  scripts/configure-android.mjs → CAMERA, VIBRATE, INTERNET, WebChromeClient
-                </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={!isNativeAndroid}
+                  onClick={() => openAndroidAccessibilitySettings()}
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-45 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Erişilebilirlik Ayarlarını Aç
+                </button>
+                <button
+                  type="button"
+                  disabled={!isNativeAndroid}
+                  onClick={() => openAndroidAppDetailsSettings()}
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-[#1E232D] hover:bg-slate-200 dark:hover:bg-[#272D39] disabled:opacity-45 text-xs font-medium text-slate-800 dark:text-slate-200 whitespace-nowrap cursor-pointer"
+                >
+                  Kısıtlı Ayarlar (Uygulama Bilgisi)
+                </button>
               </div>
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
-                <div className="font-semibold text-slate-900 dark:text-slate-100">3. GitHub Actions İş Akışı</div>
-                <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                  .github/workflows/android-build.yml → Actions → TouchAir Android APK
+
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                Android 13+ cihazlarda APK ile kurulan uygulamalarda Erişilebilirlik gri görünürse önce &quot;Uygulama
+                Bilgisi → Sağ üst ⋮ → Kısıtlı ayarlara izin ver&quot; adımını açıp ardından Erişilebilirlik servisini
+                etkinleştirin.
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] p-5 space-y-3.5">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                GitHub Actions ve Bash ile Android APK Derleme
+              </h3>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                Proje kararlı Capacitor 7 Android altyapısı, yerel MediaPipe WASM paketlemesi ve otomatik imzalı APK
+                üreten bash betiği ile yapılandırılmıştır.
+              </p>
+              <div className="space-y-2 text-xs">
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">1. Tek Komut APK Betiği</div>
+                  <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    bash scripts/build-apk.sh → release/TouchAir-debug.apk
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    2. Native Kamera + Erişilebilirlik Köprüsü
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    scripts/configure-android.mjs → CAMERA, BIND_ACCESSIBILITY_SERVICE
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">3. GitHub Actions İş Akışı</div>
+                  <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    .github/workflows/android-build.yml → Actions → TouchAir-debug-apk
+                  </div>
                 </div>
               </div>
             </div>

@@ -3,6 +3,7 @@ import {
   Camera,
   CameraOff,
   FlipHorizontal2,
+  Gauge,
   Hand,
   MousePointer2,
   RefreshCw,
@@ -15,6 +16,7 @@ import {
   getActionDefinition,
   HAND_GESTURES,
   type ActionId,
+  type CameraPerformanceMode,
   type CameraTrackingSettings,
   type HandGestureId,
   type InputSource,
@@ -36,6 +38,17 @@ interface HandTrackerCameraProps {
 
 type TrackerLoadState = 'idle' | 'loading' | 'ready' | 'error';
 
+const PERFORMANCE_PRESETS: Record<
+  CameraPerformanceMode,
+  { width: number; height: number; fps: number; label: string }
+> = {
+  fast: { width: 320, height: 240, fps: 20, label: 'Hızlı (320p)' },
+  balanced: { width: 480, height: 360, fps: 24, label: 'Dengeli (480p)' },
+  quality: { width: 640, height: 480, fps: 30, label: 'Yüksek (640p)' },
+};
+
+const PERFORMANCE_ORDER: CameraPerformanceMode[] = ['fast', 'balanced', 'quality'];
+
 const GESTURE_LABELS: Record<HandGestureId | 'pointing', string> = {
   open_palm: 'Açık Avuç',
   closed_fist: 'Kapalı Yumruk',
@@ -50,6 +63,55 @@ const GESTURE_LABELS: Record<HandGestureId | 'pointing', string> = {
   air_swipe_right: 'Havada Sağa Kaydır',
   pointing: 'İşaret Parmağı (Hava İmleci)',
 };
+
+const MODEL_ASSET_URL =
+  'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+
+// Singleton cached HandLandmarker so switching tabs or cameras never reloads WASM/model
+let sharedLandmarkerPromise: Promise<import('@mediapipe/tasks-vision').HandLandmarker> | null = null;
+
+async function getSharedHandLandmarker(): Promise<import('@mediapipe/tasks-vision').HandLandmarker> {
+  if (sharedLandmarkerPromise) return sharedLandmarkerPromise;
+
+  sharedLandmarkerPromise = (async () => {
+    const vision = await import('@mediapipe/tasks-vision');
+
+    // Prefer local bundled WASM (0ms offline load in APK), fall back to matching CDN version
+    let filesetResolver;
+    try {
+      filesetResolver = await vision.FilesetResolver.forVisionTasks('/mediapipe/wasm');
+    } catch {
+      filesetResolver = await vision.FilesetResolver.forVisionTasks(
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0/wasm'
+      );
+    }
+
+    const baseOpts = {
+      runningMode: 'VIDEO' as const,
+      numHands: 1,
+      minHandDetectionConfidence: 0.55,
+      minHandPresenceConfidence: 0.55,
+      minTrackingConfidence: 0.5,
+    };
+
+    try {
+      return await vision.HandLandmarker.createFromOptions(filesetResolver, {
+        baseOptions: { modelAssetPath: MODEL_ASSET_URL, delegate: 'GPU' },
+        ...baseOpts,
+      });
+    } catch {
+      return await vision.HandLandmarker.createFromOptions(filesetResolver, {
+        baseOptions: { modelAssetPath: MODEL_ASSET_URL, delegate: 'CPU' },
+        ...baseOpts,
+      });
+    }
+  })().catch((err) => {
+    sharedLandmarkerPromise = null;
+    throw err;
+  });
+
+  return sharedLandmarkerPromise;
+}
 
 export function HandTrackerCamera({
   source,
@@ -66,7 +128,6 @@ export function HandTrackerCamera({
 }: HandTrackerCameraProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const landmarkerRef = useRef<import('@mediapipe/tasks-vision').HandLandmarker | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
   const swipeTrackerRef = useRef(new AirSwipeTracker());
@@ -78,6 +139,17 @@ export function HandTrackerCamera({
   }>({ gesture: null, startTs: 0, triggered: false });
   const lastTriggerTsRef = useRef<number>(0);
   const smoothedCursorRef = useRef<{ x: number; y: number } | null>(null);
+
+  // Deduplication refs to eliminate unnecessary React re-renders during the video loop
+  const uiStateRef = useRef<{
+    handDetected: boolean;
+    activeGesture: HandGestureId | 'pointing' | null;
+    holdBucket: number;
+  }>({
+    handDetected: false,
+    activeGesture: null,
+    holdBucket: 0,
+  });
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -94,6 +166,27 @@ export function HandTrackerCamera({
   const [holdProgress, setHoldProgress] = useState<number>(0);
   const [lastTriggeredText, setLastTriggeredText] = useState<string | null>(null);
   const [handDetected, setHandDetected] = useState(false);
+
+  const syncUiIfChanged = useCallback(
+    (detected: boolean, gesture: HandGestureId | 'pointing' | null, progress: number) => {
+      const bucket = Math.round(progress * 20) / 20; // 5% steps
+      const prev = uiStateRef.current;
+
+      if (prev.handDetected !== detected) {
+        prev.handDetected = detected;
+        setHandDetected(detected);
+      }
+      if (prev.activeGesture !== gesture) {
+        prev.activeGesture = gesture;
+        setActiveGesture(gesture);
+      }
+      if (prev.holdBucket !== bucket) {
+        prev.holdBucket = bucket;
+        setHoldProgress(bucket);
+      }
+    },
+    []
+  );
 
   const stopCamera = useCallback(() => {
     if (rafRef.current !== null) {
@@ -112,51 +205,11 @@ export function HandTrackerCamera({
     swipeTrackerRef.current.reset();
     holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
     smoothedCursorRef.current = null;
-    setHandDetected(false);
-    setActiveGesture(null);
-    setHoldProgress(0);
-  }, []);
+    syncUiIfChanged(false, null, 0);
+  }, [syncUiIfChanged]);
 
-  const ensureLandmarker = useCallback(async () => {
-    if (landmarkerRef.current) return landmarkerRef.current;
-
-    const vision = await import('@mediapipe/tasks-vision');
-    const filesetResolver = await vision.FilesetResolver.forVisionTasks(
-      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0/wasm'
-    );
-
-    try {
-      const landmarker = await vision.HandLandmarker.createFromOptions(filesetResolver, {
-        baseOptions: {
-          modelAssetPath:
-            'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
-          delegate: 'GPU',
-        },
-        runningMode: 'VIDEO',
-        numHands: 1,
-        minHandDetectionConfidence: 0.55,
-        minHandPresenceConfidence: 0.55,
-        minTrackingConfidence: 0.5,
-      });
-      landmarkerRef.current = landmarker;
-      return landmarker;
-    } catch {
-      const landmarker = await vision.HandLandmarker.createFromOptions(filesetResolver, {
-        baseOptions: {
-          modelAssetPath:
-            'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
-          delegate: 'CPU',
-        },
-        runningMode: 'VIDEO',
-        numHands: 1,
-        minHandDetectionConfidence: 0.55,
-        minHandPresenceConfidence: 0.55,
-        minTrackingConfidence: 0.5,
-      });
-      landmarkerRef.current = landmarker;
-      return landmarker;
-    }
-  }, []);
+  const perfMode: CameraPerformanceMode = settings.performanceMode ?? 'fast';
+  const preset = PERFORMANCE_PRESETS[perfMode] ?? PERFORMANCE_PRESETS.fast;
 
   useEffect(() => {
     if (!settings.enabled) {
@@ -179,14 +232,19 @@ export function HandTrackerCamera({
       }
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: settings.facingMode },
-            width: { ideal: 640 },
-            height: { ideal: 480 },
-          },
-          audio: false,
-        });
+        // Start camera stream and warm up MediaPipe model in parallel for faster startup
+        const [stream, landmarker] = await Promise.all([
+          navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: settings.facingMode },
+              width: { ideal: preset.width },
+              height: { ideal: preset.height },
+              frameRate: { ideal: preset.fps, max: 30 },
+            },
+            audio: false,
+          }),
+          getSharedHandLandmarker(),
+        ]);
 
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
@@ -199,157 +257,173 @@ export function HandTrackerCamera({
 
         video.srcObject = stream;
         await video.play();
-
-        const landmarker = await ensureLandmarker();
         if (cancelled) return;
 
         setLoadState('ready');
 
         let lastVideoTime = -1;
+        let lastInferenceTs = 0;
+        const minFrameIntervalMs = Math.round(1000 / preset.fps);
+        const canvas = canvasRef.current;
+        const ctx = canvas ? canvas.getContext('2d', { alpha: true, desynchronized: true }) : null;
 
         const renderFrame = () => {
           if (cancelled) return;
           const v = videoRef.current;
-          const canvas = canvasRef.current;
-          if (!v || !canvas || v.readyState < 2) {
+          if (!v || !canvas || !ctx || v.readyState < 2) {
             rafRef.current = requestAnimationFrame(renderFrame);
             return;
           }
 
-          if (canvas.width !== v.videoWidth || canvas.height !== v.videoHeight) {
-            canvas.width = v.videoWidth || 640;
-            canvas.height = v.videoHeight || 480;
+          const now = performance.now();
+          if (now - lastInferenceTs < minFrameIntervalMs || v.currentTime === lastVideoTime) {
+            rafRef.current = requestAnimationFrame(renderFrame);
+            return;
           }
 
-          const ctx = canvas.getContext('2d');
-          const now = performance.now();
+          lastInferenceTs = now;
+          lastVideoTime = v.currentTime;
 
-          if (ctx && v.currentTime !== lastVideoTime) {
-            lastVideoTime = v.currentTime;
+          const cfg = settingsRef.current;
+
+          if (cfg.showSkeleton && (canvas.width !== v.videoWidth || canvas.height !== v.videoHeight)) {
+            canvas.width = v.videoWidth || preset.width;
+            canvas.height = v.videoHeight || preset.height;
+          }
+
+          const result = landmarker.detectForVideo(v, now);
+
+          if (cfg.showSkeleton) {
             ctx.clearRect(0, 0, canvas.width, canvas.height);
+          }
 
-            const result = landmarker.detectForVideo(v, now);
-            const cfg = settingsRef.current;
+          if (result.landmarks && result.landmarks.length > 0) {
+            const lm = result.landmarks[0];
+            const classified = classifyHandLandmarks(lm);
 
-            if (result.landmarks && result.landmarks.length > 0) {
-              const lm = result.landmarks[0];
-              setHandDetected(true);
-
-              const classified = classifyHandLandmarks(lm);
-
-              // Draw skeleton overlay if enabled
-              if (cfg.showSkeleton) {
-                ctx.save();
-                if (cfg.mirror) {
-                  ctx.translate(canvas.width, 0);
-                  ctx.scale(-1, 1);
-                }
-
-                ctx.strokeStyle = 'rgba(59, 130, 246, 0.85)';
-                ctx.lineWidth = 2.5;
-                for (const [startIdx, endIdx] of HAND_CONNECTIONS) {
-                  const p1 = lm[startIdx];
-                  const p2 = lm[endIdx];
-                  ctx.beginPath();
-                  ctx.moveTo(p1.x * canvas.width, p1.y * canvas.height);
-                  ctx.lineTo(p2.x * canvas.width, p2.y * canvas.height);
-                  ctx.stroke();
-                }
-
-                for (let i = 0; i < lm.length; i++) {
-                  const pt = lm[i];
-                  const isTip = i === 4 || i === 8 || i === 12 || i === 16 || i === 20;
-                  ctx.beginPath();
-                  ctx.arc(pt.x * canvas.width, pt.y * canvas.height, isTip ? 5 : 3, 0, Math.PI * 2);
-                  ctx.fillStyle = isTip ? '#F59E0B' : '#FFFFFF';
-                  ctx.fill();
-                }
-                ctx.restore();
+            // Batched skeleton rendering (3 total draw calls instead of 42)
+            if (cfg.showSkeleton) {
+              const w = canvas.width;
+              const h = canvas.height;
+              ctx.save();
+              if (cfg.mirror) {
+                ctx.translate(w, 0);
+                ctx.scale(-1, 1);
               }
 
-              // Air swipe tracking (when open palm or four fingers)
-              if (classified.gesture === 'open_palm' || classified.gesture === 'four_fingers') {
-                const swipe = swipeTrackerRef.current.push(
-                  classified.palmCenter.x,
-                  classified.palmCenter.y,
-                  now,
-                  cfg.mirror
-                );
-                if (swipe && now - lastTriggerTsRef.current >= cfg.cooldownMs) {
-                  const action = mappingsRef.current[swipe];
-                  if (action && action !== 'none') {
-                    lastTriggerTsRef.current = now;
-                    holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
-                    setHoldProgress(0);
-                    setActiveGesture(swipe);
-                    const def = getActionDefinition(action);
-                    setLastTriggeredText(`${GESTURE_LABELS[swipe]} → ${def.label}`);
-                    onTriggerRef.current(action, source, GESTURE_LABELS[swipe]);
-                  }
-                }
-              } else {
-                swipeTrackerRef.current.reset();
+              ctx.beginPath();
+              ctx.strokeStyle = 'rgba(59, 130, 246, 0.85)';
+              ctx.lineWidth = 2;
+              for (let c = 0; c < HAND_CONNECTIONS.length; c++) {
+                const [sIdx, eIdx] = HAND_CONNECTIONS[c];
+                ctx.moveTo(lm[sIdx].x * w, lm[sIdx].y * h);
+                ctx.lineTo(lm[eIdx].x * w, lm[eIdx].y * h);
               }
+              ctx.stroke();
 
-              // Air cursor mode when pointing with index finger
-              if (classified.isPointing && cfg.airCursorEnabled) {
-                const rawX = cfg.mirror ? 1 - classified.indexTip.x : classified.indexTip.x;
-                const rawY = classified.indexTip.y;
-                // Remap inner 70% frame to full screen for comfortable edge reach
-                const mappedX = Math.max(0, Math.min(1, (rawX - 0.14) / 0.72));
-                const mappedY = Math.max(0, Math.min(1, (rawY - 0.14) / 0.72));
+              // Joints pass
+              ctx.beginPath();
+              ctx.fillStyle = '#FFFFFF';
+              for (let i = 0; i < lm.length; i++) {
+                if (i === 4 || i === 8 || i === 12 || i === 16 || i === 20) continue;
+                const x = lm[i].x * w;
+                const y = lm[i].y * h;
+                ctx.moveTo(x + 2.5, y);
+                ctx.arc(x, y, 2.5, 0, Math.PI * 2);
+              }
+              ctx.fill();
 
-                const prev = smoothedCursorRef.current ?? { x: mappedX, y: mappedY };
-                const smoothX = prev.x + (mappedX - prev.x) * 0.35;
-                const smoothY = prev.y + (mappedY - prev.y) * 0.35;
-                smoothedCursorRef.current = { x: smoothX, y: smoothY };
+              // Fingertips pass
+              ctx.beginPath();
+              ctx.fillStyle = '#F59E0B';
+              const tips = [4, 8, 12, 16, 20];
+              for (let t = 0; t < tips.length; t++) {
+                const pt = lm[tips[t]];
+                const x = pt.x * w;
+                const y = pt.y * h;
+                ctx.moveTo(x + 4, y);
+                ctx.arc(x, y, 4, 0, Math.PI * 2);
+              }
+              ctx.fill();
 
-                onAirCursorRef.current?.(smoothX, smoothY, source);
-                setActiveGesture('pointing');
-                setHoldProgress(0);
-                holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
-              } else if (
-                classified.gesture &&
-                classified.gesture !== 'pointing' &&
-                classified.confidence >= cfg.confidenceThreshold
-              ) {
-                const detectedId = classified.gesture;
-                setActiveGesture(detectedId);
+              ctx.restore();
+            }
 
-                const mappedAction = mappingsRef.current[detectedId];
-                if (mappedAction && mappedAction !== 'none') {
-                  if (holdStateRef.current.gesture !== detectedId) {
-                    holdStateRef.current = { gesture: detectedId, startTs: now, triggered: false };
-                    setHoldProgress(0);
-                  } else if (!holdStateRef.current.triggered) {
-                    const elapsed = now - holdStateRef.current.startTs;
-                    const pct = Math.min(1, elapsed / cfg.holdDurationMs);
-                    setHoldProgress(pct);
-
-                    if (pct >= 1 && now - lastTriggerTsRef.current >= cfg.cooldownMs) {
-                      holdStateRef.current.triggered = true;
-                      lastTriggerTsRef.current = now;
-                      const def = getActionDefinition(mappedAction);
-                      const label = mappedAction === 'custom_shortcut' ? customShortcutLabel : def.label;
-                      setLastTriggeredText(`${GESTURE_LABELS[detectedId]} → ${label}`);
-                      onTriggerRef.current(mappedAction, source, GESTURE_LABELS[detectedId]);
-                    }
-                  }
-                } else {
-                  setHoldProgress(0);
+            // Air swipe tracking (when open palm or four fingers)
+            if (classified.gesture === 'open_palm' || classified.gesture === 'four_fingers') {
+              const swipe = swipeTrackerRef.current.push(
+                classified.palmCenter.x,
+                classified.palmCenter.y,
+                now,
+                cfg.mirror
+              );
+              if (swipe && now - lastTriggerTsRef.current >= cfg.cooldownMs) {
+                const action = mappingsRef.current[swipe];
+                if (action && action !== 'none') {
+                  lastTriggerTsRef.current = now;
+                  holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
+                  syncUiIfChanged(true, swipe, 0);
+                  const def = getActionDefinition(action);
+                  setLastTriggeredText(`${GESTURE_LABELS[swipe]} → ${def.label}`);
+                  onTriggerRef.current(action, source, GESTURE_LABELS[swipe]);
                 }
-              } else {
-                setActiveGesture(null);
-                setHoldProgress(0);
-                holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
               }
             } else {
-              setHandDetected(false);
-              setActiveGesture(null);
-              setHoldProgress(0);
-              holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
               swipeTrackerRef.current.reset();
             }
+
+            // Air cursor mode when pointing with index finger
+            if (classified.isPointing && cfg.airCursorEnabled) {
+              const rawX = cfg.mirror ? 1 - classified.indexTip.x : classified.indexTip.x;
+              const rawY = classified.indexTip.y;
+              const mappedX = Math.max(0, Math.min(1, (rawX - 0.14) / 0.72));
+              const mappedY = Math.max(0, Math.min(1, (rawY - 0.14) / 0.72));
+
+              const prev = smoothedCursorRef.current ?? { x: mappedX, y: mappedY };
+              const smoothX = prev.x + (mappedX - prev.x) * 0.4;
+              const smoothY = prev.y + (mappedY - prev.y) * 0.4;
+              smoothedCursorRef.current = { x: smoothX, y: smoothY };
+
+              onAirCursorRef.current?.(smoothX, smoothY, source);
+              holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
+              syncUiIfChanged(true, 'pointing', 0);
+            } else if (
+              classified.gesture &&
+              classified.gesture !== 'pointing' &&
+              classified.confidence >= cfg.confidenceThreshold
+            ) {
+              const detectedId = classified.gesture;
+              const mappedAction = mappingsRef.current[detectedId];
+
+              if (mappedAction && mappedAction !== 'none') {
+                if (holdStateRef.current.gesture !== detectedId) {
+                  holdStateRef.current = { gesture: detectedId, startTs: now, triggered: false };
+                  syncUiIfChanged(true, detectedId, 0);
+                } else if (!holdStateRef.current.triggered) {
+                  const elapsed = now - holdStateRef.current.startTs;
+                  const pct = Math.min(1, elapsed / cfg.holdDurationMs);
+                  syncUiIfChanged(true, detectedId, pct);
+
+                  if (pct >= 1 && now - lastTriggerTsRef.current >= cfg.cooldownMs) {
+                    holdStateRef.current.triggered = true;
+                    lastTriggerTsRef.current = now;
+                    const def = getActionDefinition(mappedAction);
+                    const label = mappedAction === 'custom_shortcut' ? customShortcutLabel : def.label;
+                    setLastTriggeredText(`${GESTURE_LABELS[detectedId]} → ${label}`);
+                    onTriggerRef.current(mappedAction, source, GESTURE_LABELS[detectedId]);
+                  }
+                }
+              } else {
+                syncUiIfChanged(true, detectedId, 0);
+              }
+            } else {
+              holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
+              syncUiIfChanged(true, null, 0);
+            }
+          } else {
+            holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
+            swipeTrackerRef.current.reset();
+            syncUiIfChanged(false, null, 0);
           }
 
           rafRef.current = requestAnimationFrame(renderFrame);
@@ -375,7 +449,23 @@ export function HandTrackerCamera({
       cancelled = true;
       stopCamera();
     };
-  }, [settings.enabled, settings.facingMode, ensureLandmarker, stopCamera, source, customShortcutLabel]);
+  }, [
+    settings.enabled,
+    settings.facingMode,
+    preset.width,
+    preset.height,
+    preset.fps,
+    stopCamera,
+    syncUiIfChanged,
+    source,
+    customShortcutLabel,
+  ]);
+
+  const handleCyclePerformance = () => {
+    const idx = PERFORMANCE_ORDER.indexOf(perfMode);
+    const next = PERFORMANCE_ORDER[(idx + 1) % PERFORMANCE_ORDER.length];
+    onUpdateSettings({ performanceMode: next });
+  };
 
   const handleSimulateGesture = (gestureId: HandGestureId) => {
     const action = mappings[gestureId];
@@ -439,7 +529,9 @@ export function HandTrackerCamera({
         />
         <canvas
           ref={canvasRef}
-          className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+          className={`absolute inset-0 w-full h-full object-cover pointer-events-none ${
+            settings.showSkeleton ? 'opacity-100' : 'opacity-0'
+          }`}
         />
 
         {/* Idle / Loading / Error states */}
@@ -450,8 +542,7 @@ export function HandTrackerCamera({
             </div>
             <p className="text-sm font-medium text-slate-100">El Takibi Kamerası Hazır</p>
             <p className="text-xs text-slate-400 mt-1 max-w-xs">
-              21 noktalı gerçek zamanlı el takibini açarak özel el hareketleriyle komut gönderin ve işaret parmağınızla
-              imleci yönetin.
+              Düşük gecikmeli 21 noktalı el takibini başlatın ({preset.label} · {preset.fps} FPS).
             </p>
           </div>
         )}
@@ -460,7 +551,7 @@ export function HandTrackerCamera({
           <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-black/70">
             <RefreshCw className="w-6 h-6 text-blue-400 animate-spin mb-3" />
             <p className="text-sm font-medium text-white">El takibi modeli ve kamera hazırlanıyor...</p>
-            <p className="text-xs text-slate-400 mt-1">İlk açılışta model önbelleğe alınır.</p>
+            <p className="text-xs text-slate-400 mt-1">Model önbelleğe alındıktan sonra anında açılır.</p>
           </div>
         )}
 
@@ -487,6 +578,8 @@ export function HandTrackerCamera({
                 <span>{handDetected ? 'El algılandı' : 'El bekleniyor'}</span>
                 <span aria-hidden="true">·</span>
                 <span>{settings.facingMode === 'user' ? 'Ön Kamera' : 'Arka Kamera'}</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">{preset.fps} FPS</span>
               </div>
               <div className="text-sm font-semibold text-white truncate mt-0.5">
                 {activeGesture ? GESTURE_LABELS[activeGesture] : 'Kameraya el işareti gösterin'}
@@ -535,6 +628,16 @@ export function HandTrackerCamera({
           >
             <SwitchCamera className="w-3.5 h-3.5" />
             {settings.facingMode === 'user' ? 'Ön' : 'Arka'}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleCyclePerformance}
+            className="min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-[#1B2029] border border-slate-200 dark:border-[#2B313D] text-slate-700 dark:text-slate-200 hover:border-blue-500 flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            title="Kamera çözünürlük ve FPS performans modunu değiştir"
+          >
+            <Gauge className="w-3.5 h-3.5" />
+            {preset.label}
           </button>
 
           <button

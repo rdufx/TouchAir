@@ -94,9 +94,12 @@ export interface TouchpadSettings {
   showTouchRipples: boolean;
 }
 
+export type CameraPerformanceMode = 'fast' | 'balanced' | 'quality';
+
 export interface CameraTrackingSettings {
   enabled: boolean;
   facingMode: 'user' | 'environment';
+  performanceMode: CameraPerformanceMode;
   mirror: boolean;
   showSkeleton: boolean;
   airCursorEnabled: boolean;
@@ -276,6 +279,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   phoneCamera: {
     enabled: false,
     facingMode: 'user',
+    performanceMode: 'fast',
     mirror: true,
     showSkeleton: true,
     airCursorEnabled: true,
@@ -286,6 +290,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   tabletCamera: {
     enabled: false,
     facingMode: 'user',
+    performanceMode: 'fast',
     mirror: true,
     showSkeleton: true,
     airCursorEnabled: true,

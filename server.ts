@@ -103,6 +103,9 @@ async function startServer() {
     res.json({ ok: true, activeRooms: rooms.size, uptimeSec: Math.floor(process.uptime()) });
   });
 
+  const mpWasmDir = path.resolve(__dirname, 'node_modules/@mediapipe/tasks-vision/wasm');
+  app.use('/mediapipe/wasm', express.static(mpWasmDir, { maxAge: '7d' }));
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

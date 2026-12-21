@@ -28,10 +28,10 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Build Android APK via bash script
+      - name: Build & verify Android APK
         run: |
           chmod +x scripts/build-apk.sh
-          bash scripts/build-apk.sh
+          bash scripts/build-apk.sh --clean
 
       - name: Upload TouchAir Debug APK
         uses: actions/upload-artifact@v4

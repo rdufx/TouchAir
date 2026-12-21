@@ -13,8 +13,9 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
-    "@capacitor/cli": "^9.2.0",
-    "@capacitor/core": "^9.2.0",
+    "@capacitor/android": "^7.6.9",
+    "@capacitor/cli": "^7.6.9",
+    "@capacitor/core": "^7.6.9",
     "@google/genai": "^2.4.0",
     "@mediapipe/tasks-vision": "^1.4.0",
     "@tailwindcss/vite": "^4.3.3",

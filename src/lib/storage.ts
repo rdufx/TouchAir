@@ -10,6 +10,62 @@ import {
 const SETTINGS_STORAGE_KEY = 'touchair_settings_v1';
 const ROOM_STORAGE_KEY = 'touchair_last_room_v1';
 
+interface TouchAirAndroidBridge {
+  onAction?: (json: string) => void;
+  onCursorMove?: (x: number, y: number) => void;
+  isAccessibilityEnabled?: () => boolean;
+  openAccessibilitySettings?: () => void;
+  openAppDetailsSettings?: () => void;
+}
+
+function getAndroidBridge(): TouchAirAndroidBridge | null {
+  if (typeof window === 'undefined') return null;
+  const bridge = (window as unknown as { TouchAirAndroid?: TouchAirAndroidBridge }).TouchAirAndroid;
+  return bridge ?? null;
+}
+
+export function isAndroidNativeBridgeAvailable(): boolean {
+  return getAndroidBridge() !== null;
+}
+
+export function isAndroidAccessibilityEnabled(): boolean {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.isAccessibilityEnabled === 'function') {
+      return Boolean(bridge.isAccessibilityEnabled());
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export function openAndroidAccessibilitySettings(): boolean {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.openAccessibilitySettings === 'function') {
+      bridge.openAccessibilitySettings();
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export function openAndroidAppDetailsSettings(): boolean {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.openAppDetailsSettings === 'function') {
+      bridge.openAppDetailsSettings();
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
 export function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
@@ -97,8 +153,22 @@ export function triggerHaptic(enabled: boolean, pattern: number | number[] = 12)
 }
 
 /**
- * Dispatches structured events so an Android Capacitor native bridge or
- * AccessibilityService wrapper can intercept TouchAir actions natively.
+ * Forwards normalized cursor coordinates (0..1) to the native Android Accessibility bridge.
+ */
+export function dispatchNativeCursorBridge(x: number, y: number): void {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.onCursorMove === 'function') {
+      bridge.onCursorMove(x, y);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Dispatches structured events so the Android Capacitor native AccessibilityService
+ * can execute TouchAir actions system-wide on the controlled tablet.
  */
 export function dispatchNativeActionBridge(payload: {
   action: ActionId;
@@ -109,10 +179,9 @@ export function dispatchNativeActionBridge(payload: {
   if (typeof window === 'undefined') return;
   try {
     window.dispatchEvent(new CustomEvent('touchair:action', { detail: payload }));
-    const nativeBridge = (window as unknown as { TouchAirAndroid?: { onAction?: (json: string) => void } })
-      .TouchAirAndroid;
-    if (nativeBridge && typeof nativeBridge.onAction === 'function') {
-      nativeBridge.onAction(JSON.stringify(payload));
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.onAction === 'function') {
+      bridge.onAction(JSON.stringify(payload));
     }
   } catch {
     // ignore
