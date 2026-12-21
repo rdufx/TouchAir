@@ -28,8 +28,15 @@ if [[ "${NODE_MAJOR}" -lt 20 ]]; then
   exit 1
 fi
 
-if [[ -z "${ANDROID_HOME:-}" && -z "${ANDROID_SDK_ROOT:-}" ]]; then
-  if [[ -d "${HOME}/Android/Sdk" ]]; then
+if [[ -n "${ANDROID_HOME:-}" && -z "${ANDROID_SDK_ROOT:-}" ]]; then
+  export ANDROID_SDK_ROOT="${ANDROID_HOME}"
+elif [[ -z "${ANDROID_HOME:-}" && -n "${ANDROID_SDK_ROOT:-}" ]]; then
+  export ANDROID_HOME="${ANDROID_SDK_ROOT}"
+elif [[ -z "${ANDROID_HOME:-}" && -z "${ANDROID_SDK_ROOT:-}" ]]; then
+  if [[ -d "/usr/local/lib/android/sdk" ]]; then
+    export ANDROID_HOME="/usr/local/lib/android/sdk"
+    export ANDROID_SDK_ROOT="/usr/local/lib/android/sdk"
+  elif [[ -d "${HOME}/Android/Sdk" ]]; then
     export ANDROID_HOME="${HOME}/Android/Sdk"
     export ANDROID_SDK_ROOT="${HOME}/Android/Sdk"
   elif [[ -d "${HOME}/Library/Android/sdk" ]]; then
