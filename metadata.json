@@ -1,0 +1,6 @@
+{
+  "name": "TouchAir",
+  "description": "Telefonunuzu tabletiniz için çoklu parmak destekli dokunmatik yüzeye ve çift kamera el takibi kontrolcüsüne dönüştürün.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,307 @@
+export type DeviceRole = 'phone' | 'tablet';
+
+export type NavigationTab = 'touchpad' | 'camera' | 'tablet' | 'settings';
+
+export type TouchGestureId =
+  | 'tap_1'
+  | 'tap_2'
+  | 'tap_3'
+  | 'tap_4'
+  | 'swipe_3_up'
+  | 'swipe_3_down'
+  | 'swipe_3_left'
+  | 'swipe_3_right'
+  | 'swipe_4_left'
+  | 'swipe_4_right'
+  | 'pinch_in'
+  | 'pinch_out';
+
+export type HandGestureId =
+  | 'open_palm'
+  | 'closed_fist'
+  | 'pinch_click'
+  | 'victory'
+  | 'thumbs_up'
+  | 'thumbs_down'
+  | 'three_fingers'
+  | 'four_fingers'
+  | 'rock_sign'
+  | 'air_swipe_left'
+  | 'air_swipe_right';
+
+export type ActionId =
+  | 'none'
+  | 'left_click'
+  | 'right_click'
+  | 'middle_click'
+  | 'double_click'
+  | 'drag_lock'
+  | 'home'
+  | 'back'
+  | 'recents'
+  | 'notifications'
+  | 'screenshot'
+  | 'split_screen'
+  | 'lock_screen'
+  | 'zoom_in'
+  | 'zoom_out'
+  | 'scroll_up'
+  | 'scroll_down'
+  | 'prev_tab'
+  | 'next_tab'
+  | 'media_play_pause'
+  | 'media_next'
+  | 'media_prev'
+  | 'volume_up'
+  | 'volume_down'
+  | 'volume_mute'
+  | 'slide_next'
+  | 'slide_prev'
+  | 'toggle_laser'
+  | 'copy'
+  | 'paste'
+  | 'undo'
+  | 'custom_shortcut';
+
+export type ActionCategory =
+  | 'İmleç ve Tıklama'
+  | 'Sistem'
+  | 'Gezinme ve Görünüm'
+  | 'Medya ve Ses'
+  | 'Sunum ve Kısayol';
+
+export interface ActionDefinition {
+  id: ActionId;
+  label: string;
+  category: ActionCategory;
+  shortcutHint?: string;
+}
+
+export interface GestureMetadata {
+  id: string;
+  label: string;
+  description: string;
+  fingerCount?: number;
+}
+
+export interface TouchpadSettings {
+  sensitivity: number; // 0.5 - 3.0
+  scrollSpeed: number; // 0.5 - 2.5
+  naturalScroll: boolean;
+  tapToClick: boolean;
+  hapticFeedback: boolean;
+  showMouseButtons: boolean;
+  showTouchRipples: boolean;
+}
+
+export interface CameraTrackingSettings {
+  enabled: boolean;
+  facingMode: 'user' | 'environment';
+  mirror: boolean;
+  showSkeleton: boolean;
+  airCursorEnabled: boolean;
+  confidenceThreshold: number; // 0.45 - 0.9
+  holdDurationMs: number; // 200 - 1200
+  cooldownMs: number; // 350 - 1800
+}
+
+export interface AppSettings {
+  touchpad: TouchpadSettings;
+  phoneCamera: CameraTrackingSettings;
+  tabletCamera: CameraTrackingSettings;
+  touchMappings: Record<TouchGestureId, ActionId>;
+  phoneHandMappings: Record<HandGestureId, ActionId>;
+  tabletHandMappings: Record<HandGestureId, ActionId>;
+  syncCameraMappings: boolean;
+  customShortcutLabel: string;
+  customServerUrl: string;
+  theme: 'dark' | 'light';
+}
+
+export type InputSource = 'touchpad' | 'phone_camera' | 'tablet_camera' | 'keyboard';
+
+export interface ExecutedActionEvent {
+  id: string;
+  action: ActionId;
+  source: InputSource;
+  gestureLabel: string;
+  timestamp: number;
+  customLabel?: string;
+}
+
+export interface CursorState {
+  x: number; // 0..1 normalized
+  y: number; // 0..1 normalized
+  pressed: boolean;
+  dragLocked: boolean;
+  laserMode: boolean;
+}
+
+export interface RoomPeer {
+  id: string;
+  role: DeviceRole;
+  name: string;
+  connectedAt: number;
+}
+
+export type WsClientMessage =
+  | { type: 'room:join'; roomCode: string; role: DeviceRole; deviceName: string }
+  | { type: 'cursor:delta'; dx: number; dy: number; source: InputSource }
+  | { type: 'cursor:absolute'; x: number; y: number; source: InputSource }
+  | { type: 'cursor:scroll'; dx: number; dy: number }
+  | { type: 'action:trigger'; action: ActionId; source: InputSource; gestureLabel: string; customLabel?: string }
+  | { type: 'text:input'; text: string }
+  | { type: 'settings:sync'; settings: Partial<AppSettings> }
+  | { type: 'ping'; ts: number };
+
+export type WsServerMessage =
+  | { type: 'room:joined'; roomCode: string; clientId: string; peers: RoomPeer[] }
+  | { type: 'room:peers'; peers: RoomPeer[] }
+  | { type: 'cursor:delta'; dx: number; dy: number; source: InputSource; senderId: string }
+  | { type: 'cursor:absolute'; x: number; y: number; source: InputSource; senderId: string }
+  | { type: 'cursor:scroll'; dx: number; dy: number; senderId: string }
+  | { type: 'action:trigger'; action: ActionId; source: InputSource; gestureLabel: string; customLabel?: string; senderId: string }
+  | { type: 'text:input'; text: string; senderId: string }
+  | { type: 'settings:sync'; settings: Partial<AppSettings>; senderId: string }
+  | { type: 'pong'; ts: number }
+  | { type: 'error'; message: string };
+
+export const ACTION_CATALOG: ActionDefinition[] = [
+  { id: 'none', label: 'Atama Yok (Devre Dışı)', category: 'İmleç ve Tıklama' },
+  { id: 'left_click', label: 'Sol Tık', category: 'İmleç ve Tıklama', shortcutHint: 'LMB' },
+  { id: 'right_click', label: 'Sağ Tık (Bağlam Menüsü)', category: 'İmleç ve Tıklama', shortcutHint: 'RMB' },
+  { id: 'middle_click', label: 'Orta Tık', category: 'İmleç ve Tıklama', shortcutHint: 'MMB' },
+  { id: 'double_click', label: 'Çift Tık', category: 'İmleç ve Tıklama', shortcutHint: '2× LMB' },
+  { id: 'drag_lock', label: 'Sürükle Bırak Kilidi', category: 'İmleç ve Tıklama', shortcutHint: 'Hold' },
+
+  { id: 'home', label: 'Ana Ekran', category: 'Sistem', shortcutHint: 'Home' },
+  { id: 'back', label: 'Geri Dön', category: 'Sistem', shortcutHint: 'Back' },
+  { id: 'recents', label: 'Son Uygulamalar', category: 'Sistem', shortcutHint: 'Overview' },
+  { id: 'notifications', label: 'Bildirim Paneli', category: 'Sistem', shortcutHint: 'Shade' },
+  { id: 'screenshot', label: 'Ekran Görüntüsü Al', category: 'Sistem', shortcutHint: 'PrtSc' },
+  { id: 'split_screen', label: 'Bölünmüş Ekran', category: 'Sistem', shortcutHint: 'Split' },
+  { id: 'lock_screen', label: 'Ekranı Kilitle', category: 'Sistem', shortcutHint: 'Lock' },
+
+  { id: 'zoom_in', label: 'Yakınlaştır (+)', category: 'Gezinme ve Görünüm', shortcutHint: 'Ctrl +' },
+  { id: 'zoom_out', label: 'Uzaklaştır (-)', category: 'Gezinme ve Görünüm', shortcutHint: 'Ctrl -' },
+  { id: 'scroll_up', label: 'Sayfayı Yukarı Kaydır', category: 'Gezinme ve Görünüm', shortcutHint: 'PgUp' },
+  { id: 'scroll_down', label: 'Sayfayı Aşağı Kaydır', category: 'Gezinme ve Görünüm', shortcutHint: 'PgDn' },
+  { id: 'prev_tab', label: 'Önceki Sekme / Uygulama', category: 'Gezinme ve Görünüm', shortcutHint: 'Alt ←' },
+  { id: 'next_tab', label: 'Sonraki Sekme / Uygulama', category: 'Gezinme ve Görünüm', shortcutHint: 'Alt →' },
+
+  { id: 'media_play_pause', label: 'Oynat / Duraklat', category: 'Medya ve Ses', shortcutHint: 'Play' },
+  { id: 'media_next', label: 'Sonraki Parça', category: 'Medya ve Ses', shortcutHint: 'Next' },
+  { id: 'media_prev', label: 'Önceki Parça', category: 'Medya ve Ses', shortcutHint: 'Prev' },
+  { id: 'volume_up', label: 'Sesi Artır', category: 'Medya ve Ses', shortcutHint: 'Vol +' },
+  { id: 'volume_down', label: 'Sesi Azalt', category: 'Medya ve Ses', shortcutHint: 'Vol -' },
+  { id: 'volume_mute', label: 'Sesi Kapat / Aç', category: 'Medya ve Ses', shortcutHint: 'Mute' },
+
+  { id: 'slide_next', label: 'Sonraki Slayt', category: 'Sunum ve Kısayol', shortcutHint: '→' },
+  { id: 'slide_prev', label: 'Önceki Slayt', category: 'Sunum ve Kısayol', shortcutHint: '←' },
+  { id: 'toggle_laser', label: 'Lazer İşaretçi Aç / Kapa', category: 'Sunum ve Kısayol', shortcutHint: 'Laser' },
+  { id: 'copy', label: 'Kopyala', category: 'Sunum ve Kısayol', shortcutHint: 'Ctrl+C' },
+  { id: 'paste', label: 'Yapıştır', category: 'Sunum ve Kısayol', shortcutHint: 'Ctrl+V' },
+  { id: 'undo', label: 'Geri Al', category: 'Sunum ve Kısayol', shortcutHint: 'Ctrl+Z' },
+  { id: 'custom_shortcut', label: 'Özel Kısayol Komutu', category: 'Sunum ve Kısayol', shortcutHint: 'Custom' },
+];
+
+export const TOUCH_GESTURES: GestureMetadata[] = [
+  { id: 'tap_1', label: '1 Parmak Dokunuşu', description: 'Yüzeye tek parmakla kısa dokunma', fingerCount: 1 },
+  { id: 'tap_2', label: '2 Parmak Dokunuşu', description: 'İki parmakla eşzamanlı kısa dokunma', fingerCount: 2 },
+  { id: 'tap_3', label: '3 Parmak Dokunuşu', description: 'Üç parmakla eşzamanlı dokunma', fingerCount: 3 },
+  { id: 'tap_4', label: '4 Parmak Dokunuşu', description: 'Dört parmakla eşzamanlı dokunma', fingerCount: 4 },
+  { id: 'swipe_3_up', label: '3 Parmak Yukarı Kaydırma', description: 'Üç parmakla yukarı doğru hızlı kaydırma', fingerCount: 3 },
+  { id: 'swipe_3_down', label: '3 Parmak Aşağı Kaydırma', description: 'Üç parmakla aşağı doğru hızlı kaydırma', fingerCount: 3 },
+  { id: 'swipe_3_left', label: '3 Parmak Sola Kaydırma', description: 'Üç parmakla sola doğru kaydırma', fingerCount: 3 },
+  { id: 'swipe_3_right', label: '3 Parmak Sağa Kaydırma', description: 'Üç parmakla sağa doğru kaydırma', fingerCount: 3 },
+  { id: 'swipe_4_left', label: '4 Parmak Sola Kaydırma', description: 'Dört parmakla sola doğru geçiş', fingerCount: 4 },
+  { id: 'swipe_4_right', label: '4 Parmak Sağa Kaydırma', description: 'Dört parmakla sağa doğru geçiş', fingerCount: 4 },
+  { id: 'pinch_in', label: '2 Parmak Kıstırma (İçe)', description: 'İki parmağı birbirine yaklaştırma', fingerCount: 2 },
+  { id: 'pinch_out', label: '2 Parmak Açma (Dışa)', description: 'İki parmağı birbirinden uzaklaştırma', fingerCount: 2 },
+];
+
+export const HAND_GESTURES: GestureMetadata[] = [
+  { id: 'open_palm', label: 'Açık Avuç (5 Parmak)', description: 'Tüm parmaklar açık şekilde kameraya gösterme' },
+  { id: 'closed_fist', label: 'Kapalı Yumruk', description: 'Tüm parmaklar kapalı yumruk pozisyonu' },
+  { id: 'pinch_click', label: 'Başparmak-İşaret Kıstırma', description: 'Başparmak ve işaret parmağı uçlarını birleştirme' },
+  { id: 'victory', label: 'Zafer İşareti (V)', description: 'İşaret ve orta parmak açık, diğerleri kapalı' },
+  { id: 'thumbs_up', label: 'Başparmak Yukarı', description: 'Sadece başparmak yukarı yönlü açık' },
+  { id: 'thumbs_down', label: 'Başparmak Aşağı', description: 'Sadece başparmak aşağı yönlü açık' },
+  { id: 'three_fingers', label: 'Üç Parmak', description: 'İşaret, orta ve yüzük parmağı açık' },
+  { id: 'four_fingers', label: 'Dört Parmak', description: 'Başparmak hariç dört parmak açık' },
+  { id: 'rock_sign', label: 'Rock İşareti', description: 'İşaret ve serçe parmak açık' },
+  { id: 'air_swipe_left', label: 'Havada Sola Kaydırma', description: 'Açık eli kameranın önünde hızlıca sola savurma' },
+  { id: 'air_swipe_right', label: 'Havada Sağa Kaydırma', description: 'Açık eli kameranın önünde hızlıca sağa savurma' },
+];
+
+export const DEFAULT_TOUCH_MAPPINGS: Record<TouchGestureId, ActionId> = {
+  tap_1: 'left_click',
+  tap_2: 'right_click',
+  tap_3: 'middle_click',
+  tap_4: 'notifications',
+  swipe_3_up: 'recents',
+  swipe_3_down: 'home',
+  swipe_3_left: 'prev_tab',
+  swipe_3_right: 'next_tab',
+  swipe_4_left: 'media_prev',
+  swipe_4_right: 'media_next',
+  pinch_in: 'zoom_out',
+  pinch_out: 'zoom_in',
+};
+
+export const DEFAULT_HAND_MAPPINGS: Record<HandGestureId, ActionId> = {
+  open_palm: 'media_play_pause',
+  closed_fist: 'volume_mute',
+  pinch_click: 'left_click',
+  victory: 'screenshot',
+  thumbs_up: 'volume_up',
+  thumbs_down: 'volume_down',
+  three_fingers: 'recents',
+  four_fingers: 'notifications',
+  rock_sign: 'toggle_laser',
+  air_swipe_left: 'slide_prev',
+  air_swipe_right: 'slide_next',
+};
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  touchpad: {
+    sensitivity: 1.4,
+    scrollSpeed: 1.2,
+    naturalScroll: true,
+    tapToClick: true,
+    hapticFeedback: true,
+    showMouseButtons: true,
+    showTouchRipples: true,
+  },
+  phoneCamera: {
+    enabled: false,
+    facingMode: 'user',
+    mirror: true,
+    showSkeleton: true,
+    airCursorEnabled: true,
+    confidenceThreshold: 0.65,
+    holdDurationMs: 420,
+    cooldownMs: 700,
+  },
+  tabletCamera: {
+    enabled: false,
+    facingMode: 'user',
+    mirror: true,
+    showSkeleton: true,
+    airCursorEnabled: true,
+    confidenceThreshold: 0.65,
+    holdDurationMs: 420,
+    cooldownMs: 700,
+  },
+  touchMappings: { ...DEFAULT_TOUCH_MAPPINGS },
+  phoneHandMappings: { ...DEFAULT_HAND_MAPPINGS },
+  tabletHandMappings: { ...DEFAULT_HAND_MAPPINGS },
+  syncCameraMappings: false,
+  customShortcutLabel: 'Ctrl+Shift+S',
+  customServerUrl: '',
+  theme: 'dark',
+};
+
+export function getActionDefinition(actionId: ActionId): ActionDefinition {
+  return ACTION_CATALOG.find((a) => a.id === actionId) ?? ACTION_CATALOG[0];
+}

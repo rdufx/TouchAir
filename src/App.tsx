@@ -1,0 +1,506 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Camera,
+  Hand,
+  Moon,
+  SlidersHorizontal,
+  Sun,
+  Tablet,
+} from 'lucide-react';
+import { HandTrackerCamera } from './components/HandTrackerCamera';
+import { PairingModal } from './components/PairingModal';
+import { SettingsView, type SettingsSection } from './components/SettingsView';
+import { TabletWorkspace } from './components/TabletWorkspace';
+import { TouchpadSurface } from './components/TouchpadSurface';
+import { usePairingSocket } from './hooks/usePairingSocket';
+import {
+  dispatchNativeActionBridge,
+  generateRoomCode,
+  loadSavedRoomCode,
+  loadSettings,
+  saveRoomCode,
+  saveSettings,
+} from './lib/storage';
+import type {
+  ActionId,
+  AppSettings,
+  CameraTrackingSettings,
+  CursorState,
+  DeviceRole,
+  ExecutedActionEvent,
+  InputSource,
+  NavigationTab,
+} from './types/control';
+
+function getInitialUrlParams(): { room?: string; role?: DeviceRole } {
+  if (typeof window === 'undefined') return {};
+  const params = new URLSearchParams(window.location.search);
+  const rawRoom = params.get('room')?.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const rawRole = params.get('role');
+  return {
+    room: rawRoom && rawRoom.length === 6 ? rawRoom : undefined,
+    role: rawRole === 'tablet' || rawRole === 'phone' ? rawRole : undefined,
+  };
+}
+
+export default function App() {
+  const initialParams = getInitialUrlParams();
+
+  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  const [role, setRole] = useState<DeviceRole>(() => initialParams.role ?? 'phone');
+  const [activeTab, setActiveTab] = useState<NavigationTab>(() =>
+    initialParams.role === 'tablet' ? 'tablet' : 'touchpad'
+  );
+  const [settingsInitialSection, setSettingsInitialSection] = useState<SettingsSection>('touch');
+  const [roomCode, setRoomCode] = useState<string>(() => {
+    if (initialParams.room) {
+      saveRoomCode(initialParams.room);
+      return initialParams.room;
+    }
+    return loadSavedRoomCode();
+  });
+  const [pairingOpen, setPairingOpen] = useState(false);
+
+  const [cursor, setCursor] = useState<CursorState>({
+    x: 0.5,
+    y: 0.48,
+    pressed: false,
+    dragLocked: false,
+    laserMode: false,
+  });
+  const [scrollOffset, setScrollOffset] = useState(0);
+  const [recentEvents, setRecentEvents] = useState<ExecutedActionEvent[]>([]);
+  const [lastActionTick, setLastActionTick] = useState<ExecutedActionEvent | null>(null);
+  const [incomingText, setIncomingText] = useState('');
+
+  // Sync theme class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (settings.theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', settings.theme === 'dark' ? '#0E1013' : '#F6F7F9');
+    }
+  }, [settings.theme]);
+
+  // Persist settings
+  const handleUpdateSettings = useCallback((next: AppSettings) => {
+    setSettings(next);
+    saveSettings(next);
+  }, []);
+
+  const applyActionLocally = useCallback(
+    (action: ActionId, source: InputSource, gestureLabel: string, customLabel?: string) => {
+      if (action === 'none') return;
+
+      if (action === 'drag_lock') {
+        setCursor((prev) => ({ ...prev, dragLocked: !prev.dragLocked }));
+      } else if (action === 'toggle_laser') {
+        setCursor((prev) => ({ ...prev, laserMode: !prev.laserMode }));
+      }
+
+      const evt: ExecutedActionEvent = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        action,
+        source,
+        gestureLabel,
+        timestamp: Date.now(),
+        customLabel,
+      };
+
+      setLastActionTick(evt);
+      setRecentEvents((prev) => [evt, ...prev].slice(0, 20));
+      dispatchNativeActionBridge({ action, source, gestureLabel, customLabel });
+    },
+    []
+  );
+
+  const applyCursorDeltaLocally = useCallback((dx: number, dy: number) => {
+    setCursor((prev) => ({
+      ...prev,
+      x: Math.max(0.02, Math.min(0.98, prev.x + dx / 520)),
+      y: Math.max(0.03, Math.min(0.97, prev.y + dy / 360)),
+    }));
+  }, []);
+
+  const applyCursorAbsoluteLocally = useCallback((x: number, y: number) => {
+    setCursor((prev) => ({
+      ...prev,
+      x: Math.max(0.02, Math.min(0.98, x)),
+      y: Math.max(0.03, Math.min(0.97, y)),
+    }));
+  }, []);
+
+  const applyScrollLocally = useCallback((_dx: number, dy: number) => {
+    setScrollOffset((prev) => Math.max(0, Math.min(600, prev + dy)));
+  }, []);
+
+  const deviceName = role === 'tablet' ? 'Tablet (Alıcı)' : 'Telefon (Kontrolcü)';
+
+  const socket = usePairingSocket({
+    roomCode,
+    role,
+    deviceName,
+    customServerUrl: settings.customServerUrl,
+    onCursorDelta: (dx, dy) => applyCursorDeltaLocally(dx, dy),
+    onCursorAbsolute: (x, y) => applyCursorAbsoluteLocally(x, y),
+    onCursorScroll: (dx, dy) => applyScrollLocally(dx, dy),
+    onRemoteAction: (action, source, gestureLabel, customLabel) =>
+      applyActionLocally(action, source, gestureLabel, customLabel),
+    onTextInput: (text) => setIncomingText(text),
+    onSettingsSync: (incoming) => {
+      setSettings((prev) => {
+        const merged: AppSettings = {
+          ...prev,
+          touchMappings: { ...prev.touchMappings, ...(incoming.touchMappings ?? {}) },
+          phoneHandMappings: { ...prev.phoneHandMappings, ...(incoming.phoneHandMappings ?? {}) },
+          tabletHandMappings: { ...prev.tabletHandMappings, ...(incoming.tabletHandMappings ?? {}) },
+          syncCameraMappings:
+            typeof incoming.syncCameraMappings === 'boolean'
+              ? incoming.syncCameraMappings
+              : prev.syncCameraMappings,
+          customShortcutLabel: incoming.customShortcutLabel ?? prev.customShortcutLabel,
+        };
+        saveSettings(merged);
+        return merged;
+      });
+    },
+  });
+
+  const handleCursorDelta = useCallback(
+    (dx: number, dy: number, source: InputSource) => {
+      applyCursorDeltaLocally(dx, dy);
+      socket.sendMessage({ type: 'cursor:delta', dx, dy, source });
+    },
+    [applyCursorDeltaLocally, socket]
+  );
+
+  const handleAirCursorMove = useCallback(
+    (x: number, y: number, source: InputSource) => {
+      applyCursorAbsoluteLocally(x, y);
+      if (source === 'phone_camera') {
+        socket.sendMessage({ type: 'cursor:absolute', x, y, source });
+      }
+    },
+    [applyCursorAbsoluteLocally, socket]
+  );
+
+  const handleScroll = useCallback(
+    (dx: number, dy: number) => {
+      applyScrollLocally(dx, dy);
+      socket.sendMessage({ type: 'cursor:scroll', dx, dy });
+    },
+    [applyScrollLocally, socket]
+  );
+
+  const handleTriggerAction = useCallback(
+    (action: ActionId, source: InputSource, gestureLabel: string) => {
+      if (action === 'none') return;
+      const customLabel = action === 'custom_shortcut' ? settings.customShortcutLabel : undefined;
+      applyActionLocally(action, source, gestureLabel, customLabel);
+      socket.sendMessage({
+        type: 'action:trigger',
+        action,
+        source,
+        gestureLabel,
+        customLabel,
+      });
+    },
+    [applyActionLocally, settings.customShortcutLabel, socket]
+  );
+
+  const handleSendText = useCallback(
+    (text: string) => {
+      setIncomingText(text);
+      socket.sendMessage({ type: 'text:input', text });
+    },
+    [socket]
+  );
+
+  const handleUpdatePhoneCamera = useCallback(
+    (patch: Partial<CameraTrackingSettings>) => {
+      handleUpdateSettings({
+        ...settings,
+        phoneCamera: { ...settings.phoneCamera, ...patch },
+      });
+    },
+    [settings, handleUpdateSettings]
+  );
+
+  const handleUpdateTabletCamera = useCallback(
+    (patch: Partial<CameraTrackingSettings>) => {
+      handleUpdateSettings({
+        ...settings,
+        tabletCamera: { ...settings.tabletCamera, ...patch },
+      });
+    },
+    [settings, handleUpdateSettings]
+  );
+
+  const openSettingsSection = useCallback((section: SettingsSection) => {
+    setSettingsInitialSection(section);
+    setActiveTab('settings');
+  }, []);
+
+  const handleSyncSettingsToPeers = useCallback(() => {
+    socket.sendMessage({
+      type: 'settings:sync',
+      settings: {
+        touchMappings: settings.touchMappings,
+        phoneHandMappings: settings.phoneHandMappings,
+        tabletHandMappings: settings.tabletHandMappings,
+        syncCameraMappings: settings.syncCameraMappings,
+        customShortcutLabel: settings.customShortcutLabel,
+      },
+    });
+  }, [settings, socket]);
+
+  const handleChangeRole = useCallback((nextRole: DeviceRole) => {
+    setRole(nextRole);
+    setActiveTab(nextRole === 'tablet' ? 'tablet' : 'touchpad');
+  }, []);
+
+  const handleJoinRoom = useCallback((code: string) => {
+    setRoomCode(code);
+    saveRoomCode(code);
+  }, []);
+
+  const handleRegenerateRoom = useCallback(() => {
+    const nextCode = generateRoomCode();
+    setRoomCode(nextCode);
+    saveRoomCode(nextCode);
+  }, []);
+
+  const navItems: Array<{ id: NavigationTab; label: string; shortLabel: string; icon: typeof Hand }> = [
+    { id: 'touchpad', label: 'Touchpad', shortLabel: 'Touchpad', icon: Hand },
+    { id: 'camera', label: 'El Takibi', shortLabel: 'El Takibi', icon: Camera },
+    { id: 'tablet', label: 'Tablet Ekranı', shortLabel: 'Tablet', icon: Tablet },
+    { id: 'settings', label: 'Ayarlar', shortLabel: 'Ayarlar', icon: SlidersHorizontal },
+  ];
+
+  const peerConnected = socket.otherPeers.length > 0;
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#F6F7F9] dark:bg-[#0E1013] text-slate-900 dark:text-slate-100">
+      {/* Strict 3-Zone Top Bar */}
+      <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 flex items-center justify-between gap-8 bg-white/90 dark:bg-[#0E1013]/90 backdrop-blur-md border-b border-slate-200 dark:border-[#20242D] pt-safe">
+        {/* Zone 1: Single-element Brand Wordmark */}
+        <button
+          type="button"
+          onClick={() => setActiveTab(role === 'tablet' ? 'tablet' : 'touchpad')}
+          className="text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          TouchAir
+        </button>
+
+        {/* Zone 2: Clean single-line text nav links (desktop/tablet) */}
+        <nav className="hidden md:flex items-center gap-7 text-sm font-medium">
+          {navItems.map((item) => {
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 ${
+                  active
+                    ? 'text-slate-950 dark:text-white border-blue-600 dark:border-blue-500'
+                    : 'text-slate-500 dark:text-slate-400 border-transparent hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Zone 3: Single Primary Action */}
+        <button
+          type="button"
+          onClick={() => setPairingOpen(true)}
+          className="min-h-[38px] px-4 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+        >
+          {peerConnected ? `Eşli · ${roomCode}` : 'Cihaz Bağla'}
+        </button>
+      </header>
+
+      {/* Main Responsive Workspace */}
+      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-4 sm:py-6 pb-24 md:pb-8">
+        {/* Quiet context bar below header (role + room + theme switch) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4 text-xs text-slate-500 dark:text-slate-400">
+          <div className="flex flex-wrap items-center gap-2">
+            <span>{role === 'tablet' ? 'Tablet (Alıcı) Modu' : 'Telefon (Kontrolcü) Modu'}</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono tabular-nums">Oda {roomCode}</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {peerConnected
+                ? `${socket.otherPeers.length} eşli cihaz bağlı`
+                : socket.status === 'connected'
+                  ? 'Eşleşme bekleniyor'
+                  : 'Sunucuya bağlanıyor'}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() =>
+              handleUpdateSettings({
+                ...settings,
+                theme: settings.theme === 'dark' ? 'light' : 'dark',
+              })
+            }
+            className="min-h-[34px] px-2.5 rounded-lg hover:bg-slate-200/70 dark:hover:bg-[#1B2029] text-slate-600 dark:text-slate-300 flex items-center gap-1.5 transition-colors cursor-pointer"
+            aria-label="Temayı değiştir"
+          >
+            {settings.theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+            <span>{settings.theme === 'dark' ? 'Açık Tema' : 'Koyu Tema'}</span>
+          </button>
+        </div>
+
+        {/* TAB 1: TOUCHPAD */}
+        {activeTab === 'touchpad' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+            <div className="lg:col-span-7 flex flex-col">
+              <TouchpadSurface
+                settings={settings}
+                onCursorDelta={handleCursorDelta}
+                onScroll={handleScroll}
+                onTriggerAction={handleTriggerAction}
+                onSendText={handleSendText}
+                onOpenSettings={() => openSettingsSection('touch')}
+              />
+            </div>
+
+            {/* Live Companion Preview on Desktop / Tablet Landscape */}
+            <div className="lg:col-span-5 flex flex-col gap-4">
+              <TabletWorkspace
+                cursor={cursor}
+                scrollOffset={scrollOffset}
+                settings={settings}
+                recentEvents={recentEvents}
+                incomingText={incomingText}
+                lastActionTick={lastActionTick}
+                onUpdateTabletCameraSettings={handleUpdateTabletCamera}
+                onTriggerAction={handleTriggerAction}
+                onAirCursorMove={handleAirCursorMove}
+                onOpenTabletCameraSettings={() => openSettingsSection('tablet_camera')}
+                compactPreview
+              />
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: PHONE CAMERA HAND TRACKING */}
+        {activeTab === 'camera' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            <div className="lg:col-span-7">
+              <HandTrackerCamera
+                source="phone_camera"
+                title="Telefon Kamerası — El Takibi"
+                subtitle="Özel el hareketleriyle eşli tablete komut gönderin ve işaret parmağınızla imleci yönetin"
+                settings={settings.phoneCamera}
+                mappings={settings.phoneHandMappings}
+                customShortcutLabel={settings.customShortcutLabel}
+                onUpdateSettings={handleUpdatePhoneCamera}
+                onTriggerAction={handleTriggerAction}
+                onAirCursorMove={handleAirCursorMove}
+                onOpenSettings={() => openSettingsSection('phone_camera')}
+              />
+            </div>
+
+            <div className="lg:col-span-5">
+              <TabletWorkspace
+                cursor={cursor}
+                scrollOffset={scrollOffset}
+                settings={settings}
+                recentEvents={recentEvents}
+                incomingText={incomingText}
+                lastActionTick={lastActionTick}
+                onUpdateTabletCameraSettings={handleUpdateTabletCamera}
+                onTriggerAction={handleTriggerAction}
+                onAirCursorMove={handleAirCursorMove}
+                onOpenTabletCameraSettings={() => openSettingsSection('tablet_camera')}
+                compactPreview
+              />
+            </div>
+          </div>
+        )}
+
+        {/* TAB 3: TABLET RECEIVER + CONTROLLED DEVICE CAMERA */}
+        {activeTab === 'tablet' && (
+          <TabletWorkspace
+            cursor={cursor}
+            scrollOffset={scrollOffset}
+            settings={settings}
+            recentEvents={recentEvents}
+            incomingText={incomingText}
+            lastActionTick={lastActionTick}
+            onUpdateTabletCameraSettings={handleUpdateTabletCamera}
+            onTriggerAction={handleTriggerAction}
+            onAirCursorMove={handleAirCursorMove}
+            onOpenTabletCameraSettings={() => openSettingsSection('tablet_camera')}
+          />
+        )}
+
+        {/* TAB 4: SETTINGS & FUNCTION MAPPING */}
+        {activeTab === 'settings' && (
+          <SettingsView
+            key={settingsInitialSection}
+            settings={settings}
+            initialSection={settingsInitialSection}
+            onChangeSettings={handleUpdateSettings}
+            onSyncToPeers={handleSyncSettingsToPeers}
+          />
+        )}
+      </main>
+
+      {/* Mobile Fixed Bottom Tab Bar (< 768px, ergonomic thumb zone) */}
+      <nav
+        aria-label="Ana gezinme"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#11141A]/95 backdrop-blur-md border-t border-slate-200 dark:border-[#222731] pb-safe"
+      >
+        <div className="grid grid-cols-4 h-15 items-center">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer ${
+                  active
+                    ? 'text-blue-600 dark:text-blue-400'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                <Icon className="w-5 h-5" />
+                <span className="text-[11px] font-medium tracking-tight">{item.shortLabel}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {/* Pairing Modal */}
+      <PairingModal
+        open={pairingOpen}
+        onClose={() => setPairingOpen(false)}
+        roomCode={roomCode}
+        role={role}
+        status={socket.status}
+        peers={socket.peers}
+        latencyMs={socket.latencyMs}
+        errorMsg={socket.errorMsg}
+        onChangeRole={handleChangeRole}
+        onJoinRoomCode={handleJoinRoom}
+        onRegenerateRoom={handleRegenerateRoom}
+      />
+    </div>
+  );
+}

@@ -1,0 +1,654 @@
+import { useRef, useState } from 'react';
+import {
+  Camera,
+  Check,
+  Download,
+  Hand,
+  RotateCcw,
+  Smartphone,
+  Tablet,
+  Upload,
+} from 'lucide-react';
+import {
+  ACTION_CATALOG,
+  DEFAULT_SETTINGS,
+  HAND_GESTURES,
+  TOUCH_GESTURES,
+  type ActionCategory,
+  type ActionId,
+  type AppSettings,
+  type CameraTrackingSettings,
+  type HandGestureId,
+  type TouchGestureId,
+} from '../types/control';
+
+export type SettingsSection = 'touch' | 'phone_camera' | 'tablet_camera' | 'android';
+
+interface SettingsViewProps {
+  settings: AppSettings;
+  initialSection?: SettingsSection;
+  onChangeSettings: (next: AppSettings) => void;
+  onSyncToPeers: () => void;
+}
+
+const ACTION_CATEGORIES: ActionCategory[] = [
+  'İmleç ve Tıklama',
+  'Sistem',
+  'Gezinme ve Görünüm',
+  'Medya ve Ses',
+  'Sunum ve Kısayol',
+];
+
+function ActionSelect({
+  value,
+  onChange,
+  ariaLabel,
+}: {
+  value: ActionId;
+  onChange: (next: ActionId) => void;
+  ariaLabel: string;
+}) {
+  return (
+    <select
+      aria-label={ariaLabel}
+      value={value}
+      onChange={(e) => onChange(e.target.value as ActionId)}
+      className="w-full sm:w-64 min-h-[42px] px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#2A303C] text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500 cursor-pointer"
+    >
+      {ACTION_CATEGORIES.map((category) => (
+        <optgroup key={category} label={category}>
+          {ACTION_CATALOG.filter((a) => a.category === category).map((act) => (
+            <option key={act.id} value={act.id}>
+              {act.label}
+            </option>
+          ))}
+        </optgroup>
+      ))}
+    </select>
+  );
+}
+
+function CameraTuningBlock({
+  title,
+  cameraSettings,
+  onPatch,
+}: {
+  title: string;
+  cameraSettings: CameraTrackingSettings;
+  onPatch: (patch: Partial<CameraTrackingSettings>) => void;
+}) {
+  return (
+    <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] p-4 sm:p-5 space-y-4">
+      <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{title}</h3>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <label className="block">
+          <div className="flex items-center justify-between text-xs mb-1.5">
+            <span className="text-slate-600 dark:text-slate-300">Algılama Güven Eşiği</span>
+            <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+              %{Math.round(cameraSettings.confidenceThreshold * 100)}
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0.45}
+            max={0.9}
+            step={0.05}
+            value={cameraSettings.confidenceThreshold}
+            onChange={(e) => onPatch({ confidenceThreshold: Number(e.target.value) })}
+            className="w-full accent-blue-600 cursor-pointer"
+          />
+        </label>
+
+        <label className="block">
+          <div className="flex items-center justify-between text-xs mb-1.5">
+            <span className="text-slate-600 dark:text-slate-300">Hareket Tutma Süresi</span>
+            <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+              {cameraSettings.holdDurationMs} ms
+            </span>
+          </div>
+          <input
+            type="range"
+            min={200}
+            max={1200}
+            step={40}
+            value={cameraSettings.holdDurationMs}
+            onChange={(e) => onPatch({ holdDurationMs: Number(e.target.value) })}
+            className="w-full accent-blue-600 cursor-pointer"
+          />
+        </label>
+
+        <label className="block">
+          <div className="flex items-center justify-between text-xs mb-1.5">
+            <span className="text-slate-600 dark:text-slate-300">Tekrar Bekleme (Cooldown)</span>
+            <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+              {cameraSettings.cooldownMs} ms
+            </span>
+          </div>
+          <input
+            type="range"
+            min={350}
+            max={1800}
+            step={50}
+            value={cameraSettings.cooldownMs}
+            onChange={(e) => onPatch({ cooldownMs: Number(e.target.value) })}
+            className="w-full accent-blue-600 cursor-pointer"
+          />
+        </label>
+      </div>
+
+      <div className="flex flex-wrap gap-3 pt-1">
+        <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={cameraSettings.airCursorEnabled}
+            onChange={(e) => onPatch({ airCursorEnabled: e.target.checked })}
+            className="w-4 h-4 rounded accent-blue-600"
+          />
+          İşaret parmağıyla hava imleci
+        </label>
+        <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={cameraSettings.showSkeleton}
+            onChange={(e) => onPatch({ showSkeleton: e.target.checked })}
+            className="w-4 h-4 rounded accent-blue-600"
+          />
+          21 nokta el iskeleti çizimi
+        </label>
+        <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={cameraSettings.mirror}
+            onChange={(e) => onPatch({ mirror: e.target.checked })}
+            className="w-4 h-4 rounded accent-blue-600"
+          />
+          Ayna görüntüsü
+        </label>
+      </div>
+    </div>
+  );
+}
+
+export function SettingsView({
+  settings,
+  initialSection = 'touch',
+  onChangeSettings,
+  onSyncToPeers,
+}: SettingsViewProps) {
+  const [section, setSection] = useState<SettingsSection>(initialSection);
+  const [syncedNotice, setSyncedNotice] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleTouchMappingChange = (gid: TouchGestureId, action: ActionId) => {
+    onChangeSettings({
+      ...settings,
+      touchMappings: {
+        ...settings.touchMappings,
+        [gid]: action,
+      },
+    });
+  };
+
+  const handlePhoneHandMappingChange = (gid: HandGestureId, action: ActionId) => {
+    onChangeSettings({
+      ...settings,
+      phoneHandMappings: {
+        ...settings.phoneHandMappings,
+        [gid]: action,
+      },
+    });
+  };
+
+  const handleTabletHandMappingChange = (gid: HandGestureId, action: ActionId) => {
+    onChangeSettings({
+      ...settings,
+      tabletHandMappings: {
+        ...settings.tabletHandMappings,
+        [gid]: action,
+      },
+    });
+  };
+
+  const handleExportProfile = () => {
+    const blob = new Blob([JSON.stringify(settings, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'touchair-profil.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportProfile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportError(null);
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result)) as Partial<AppSettings>;
+        onChangeSettings({
+          ...DEFAULT_SETTINGS,
+          ...parsed,
+          touchpad: { ...DEFAULT_SETTINGS.touchpad, ...(parsed.touchpad ?? {}) },
+          phoneCamera: { ...DEFAULT_SETTINGS.phoneCamera, ...(parsed.phoneCamera ?? {}) },
+          tabletCamera: { ...DEFAULT_SETTINGS.tabletCamera, ...(parsed.tabletCamera ?? {}) },
+          touchMappings: { ...DEFAULT_SETTINGS.touchMappings, ...(parsed.touchMappings ?? {}) },
+          phoneHandMappings: { ...DEFAULT_SETTINGS.phoneHandMappings, ...(parsed.phoneHandMappings ?? {}) },
+          tabletHandMappings: { ...DEFAULT_SETTINGS.tabletHandMappings, ...(parsed.tabletHandMappings ?? {}) },
+        });
+      } catch {
+        setImportError('Profil dosyası okunamadı. Geçerli bir TouchAir JSON dosyası seçin.');
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const handleSyncClick = () => {
+    onSyncToPeers();
+    setSyncedNotice(true);
+    window.setTimeout(() => setSyncedNotice(false), 1800);
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Header & Section Tabs */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">
+            Ayarlar ve Fonksiyon Atama
+          </h1>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            Çoklu parmak hareketleri, telefon kamerası ve tablet kamerası komutlarını özelleştirin.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={handleSyncClick}
+            className="min-h-[40px] px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+          >
+            {syncedNotice ? <Check className="w-4 h-4" /> : <Smartphone className="w-4 h-4" />}
+            {syncedNotice ? 'Cihazlara Eşitlendi' : 'Eşli Cihaza Gönder'}
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeSettings({ ...DEFAULT_SETTINGS, theme: settings.theme })}
+            className="min-h-[40px] px-3 py-2 rounded-xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] text-xs font-medium text-slate-700 dark:text-slate-300 hover:border-red-500/60 flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Sıfırla
+          </button>
+        </div>
+      </div>
+
+      {/* Segmented Category Selector */}
+      <div className="flex flex-wrap items-center gap-1.5 p-1.5 rounded-2xl bg-slate-200/70 dark:bg-[#14171D] border border-slate-200/80 dark:border-[#232832]">
+        {[
+          { id: 'touch' as const, label: 'Çoklu Parmak', icon: Hand },
+          { id: 'phone_camera' as const, label: 'Telefon Kamerası', icon: Camera },
+          { id: 'tablet_camera' as const, label: 'Tablet Kamerası', icon: Tablet },
+          { id: 'android' as const, label: 'Android & Profil', icon: Smartphone },
+        ].map((tab) => {
+          const Icon = tab.icon;
+          const active = section === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setSection(tab.id)}
+              className={`flex-1 min-w-[130px] min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer ${
+                active
+                  ? 'bg-white dark:bg-[#222732] text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <Icon className="w-4 h-4 shrink-0" />
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* SECTION 1: TOUCHPAD GESTURE MAPPINGS */}
+      {section === 'touch' && (
+        <div className="space-y-4">
+          <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] p-4 sm:p-5 space-y-4">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Dokunmatik Yüzey Hassasiyeti</h3>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <label className="block">
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <span className="text-slate-600 dark:text-slate-300">İmleç Hassasiyeti</span>
+                  <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                    {settings.touchpad.sensitivity.toFixed(1)}×
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={3}
+                  step={0.1}
+                  value={settings.touchpad.sensitivity}
+                  onChange={(e) =>
+                    onChangeSettings({
+                      ...settings,
+                      touchpad: { ...settings.touchpad, sensitivity: Number(e.target.value) },
+                    })
+                  }
+                  className="w-full accent-blue-600 cursor-pointer"
+                />
+              </label>
+
+              <label className="block">
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <span className="text-slate-600 dark:text-slate-300">Kaydırma Hızı</span>
+                  <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                    {settings.touchpad.scrollSpeed.toFixed(1)}×
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={2.5}
+                  step={0.1}
+                  value={settings.touchpad.scrollSpeed}
+                  onChange={(e) =>
+                    onChangeSettings({
+                      ...settings,
+                      touchpad: { ...settings.touchpad, scrollSpeed: Number(e.target.value) },
+                    })
+                  }
+                  className="w-full accent-blue-600 cursor-pointer"
+                />
+              </label>
+            </div>
+
+            <div className="flex flex-wrap gap-x-5 gap-y-2.5 pt-1">
+              {[
+                { key: 'tapToClick' as const, label: 'Dokunarak tıkla' },
+                { key: 'naturalScroll' as const, label: 'Doğal kaydırma yönü' },
+                { key: 'hapticFeedback' as const, label: 'Titreşim geri bildirimi' },
+                { key: 'showMouseButtons' as const, label: 'Alt fare tuşlarını göster' },
+                { key: 'showTouchRipples' as const, label: 'Parmak izlerini göster' },
+              ].map((item) => (
+                <label
+                  key={item.key}
+                  className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={settings.touchpad[item.key]}
+                    onChange={(e) =>
+                      onChangeSettings({
+                        ...settings,
+                        touchpad: { ...settings.touchpad, [item.key]: e.target.checked },
+                      })
+                    }
+                    className="w-4 h-4 rounded accent-blue-600"
+                  />
+                  {item.label}
+                </label>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] overflow-hidden">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-[#262B35]">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Çoklu Parmak Hareket Atamaları
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Her dokunma, çoklu kaydırma veya kıstırma hareketine istediğiniz tablet fonksiyonunu atayın.
+              </p>
+            </div>
+            <div className="divide-y divide-slate-100 dark:divide-[#232832]">
+              {TOUCH_GESTURES.map((g) => (
+                <div
+                  key={g.id}
+                  className="px-4 sm:px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                >
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-slate-900 dark:text-slate-100">{g.label}</div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">{g.description}</div>
+                  </div>
+                  <ActionSelect
+                    ariaLabel={`${g.label} komutu`}
+                    value={settings.touchMappings[g.id as TouchGestureId]}
+                    onChange={(next) => handleTouchMappingChange(g.id as TouchGestureId, next)}
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SECTION 2: PHONE CAMERA HAND MAPPINGS */}
+      {section === 'phone_camera' && (
+        <div className="space-y-4">
+          <CameraTuningBlock
+            title="Telefon Kamerası El Takibi Ayarları"
+            cameraSettings={settings.phoneCamera}
+            onPatch={(patch) =>
+              onChangeSettings({
+                ...settings,
+                phoneCamera: { ...settings.phoneCamera, ...patch },
+              })
+            }
+          />
+
+          <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] overflow-hidden">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-[#262B35]">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Telefon Kamerası El Hareketi Komutları
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Telefon kamerasına gösterilen özel el hareketleri eşli tablete bu komutları iletir.
+              </p>
+            </div>
+            <div className="divide-y divide-slate-100 dark:divide-[#232832]">
+              {HAND_GESTURES.map((g) => (
+                <div
+                  key={g.id}
+                  className="px-4 sm:px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                >
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-slate-900 dark:text-slate-100">{g.label}</div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">{g.description}</div>
+                  </div>
+                  <ActionSelect
+                    ariaLabel={`Telefon kamerası ${g.label} komutu`}
+                    value={settings.phoneHandMappings[g.id as HandGestureId]}
+                    onChange={(next) => handlePhoneHandMappingChange(g.id as HandGestureId, next)}
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SECTION 3: CONTROLLED DEVICE (TABLET) CAMERA HAND MAPPINGS */}
+      {section === 'tablet_camera' && (
+        <div className="space-y-4">
+          <CameraTuningBlock
+            title="Kontrol Edilen Cihaz (Tablet) Kamerası Ayarları"
+            cameraSettings={settings.tabletCamera}
+            onPatch={(patch) =>
+              onChangeSettings({
+                ...settings,
+                tabletCamera: { ...settings.tabletCamera, ...patch },
+              })
+            }
+          />
+
+          <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] overflow-hidden">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-[#262B35] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Tablet Kamerası El Hareketi Komutları
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Kontrol edilen cihazın kendi kamerasından algılanan el işaretlerine özel komutlar atayın.
+                </p>
+              </div>
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 shrink-0 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.syncCameraMappings}
+                  onChange={(e) =>
+                    onChangeSettings({
+                      ...settings,
+                      syncCameraMappings: e.target.checked,
+                    })
+                  }
+                  className="w-4 h-4 rounded accent-blue-600"
+                />
+                Telefon kamerası ile aynı kullan
+              </label>
+            </div>
+
+            {settings.syncCameraMappings ? (
+              <div className="p-5 text-xs text-slate-500 dark:text-slate-400">
+                Tablet kamerası şu anda Telefon Kamerası sekmesindeki el hareketi atamalarını kullanıyor. Bağımsız komut
+                atamak için yukarıdaki kutucuğu kapatın.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-[#232832]">
+                {HAND_GESTURES.map((g) => (
+                  <div
+                    key={g.id}
+                    className="px-4 sm:px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-slate-900 dark:text-slate-100">{g.label}</div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400">{g.description}</div>
+                    </div>
+                    <ActionSelect
+                      ariaLabel={`Tablet kamerası ${g.label} komutu`}
+                      value={settings.tabletHandMappings[g.id as HandGestureId]}
+                      onChange={(next) => handleTabletHandMappingChange(g.id as HandGestureId, next)}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* SECTION 4: ANDROID APK, SERVER URL & PROFILE EXPORT */}
+      {section === 'android' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] p-5 space-y-4">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Sunucu ve Özel Kısayol Ayarları
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Android APK içinden eşleştirme sunucusuna bağlanmak için kendi sunucu adresinizi tanımlayın.
+              </p>
+            </div>
+
+            <label className="block">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                Özel WebSocket / Sunucu Adresi (Android APK için)
+              </span>
+              <input
+                type="url"
+                value={settings.customServerUrl}
+                onChange={(e) => onChangeSettings({ ...settings, customServerUrl: e.target.value })}
+                placeholder="Örn: https://sunucunuz.run.app veya http://192.168.1.42:3000"
+                className="mt-1.5 w-full min-h-[42px] px-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#2A303C] text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+              />
+              <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                Boş bırakılırsa tarayıcının mevcut alan adı otomatik kullanılır.
+              </span>
+            </label>
+
+            <label className="block">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                Özel Kısayol Etiketi (&quot;Özel Kısayol Komutu&quot; seçildiğinde)
+              </span>
+              <input
+                type="text"
+                maxLength={40}
+                value={settings.customShortcutLabel}
+                onChange={(e) => onChangeSettings({ ...settings, customShortcutLabel: e.target.value })}
+                placeholder="Örn: Ctrl+Shift+S"
+                className="mt-1.5 w-full min-h-[42px] px-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#2A303C] text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+              />
+            </label>
+
+            <div className="pt-2 border-t border-slate-100 dark:border-[#232832] space-y-2">
+              <div className="text-xs font-medium text-slate-700 dark:text-slate-300">Profil Yedekleme</div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleExportProfile}
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-[#1E232D] hover:bg-slate-200 dark:hover:bg-[#272D39] text-xs font-medium text-slate-800 dark:text-slate-200 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  JSON Dışa Aktar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-[#1E232D] hover:bg-slate-200 dark:hover:bg-[#272D39] text-xs font-medium text-slate-800 dark:text-slate-200 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  JSON İçe Aktar
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="application/json"
+                  onChange={handleImportProfile}
+                  className="hidden"
+                />
+              </div>
+              {importError && <p className="text-xs text-red-500">{importError}</p>}
+            </div>
+          </div>
+
+          <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] p-5 space-y-3.5">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              GitHub Actions ile Android APK Derleme
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              Bu proje Capacitor Android altyapısı ve hazır GitHub Actions iş akışı ile yapılandırılmıştır. Kodu GitHub
+              deponuza gönderdiğinizde APK otomatik olarak derlenir ve indirilebilir Artifact olarak sunulur.
+            </p>
+            <div className="space-y-2 text-xs">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
+                <div className="font-semibold text-slate-900 dark:text-slate-100">1. Capacitor Yapılandırması</div>
+                <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  capacitor.config.ts · com.touchair.pad · webDir: dist
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
+                <div className="font-semibold text-slate-900 dark:text-slate-100">
+                  2. Otomatik İzin ve WebView Kamera Köprüsü
+                </div>
+                <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  scripts/configure-android.mjs → CAMERA, VIBRATE, INTERNET, WebChromeClient
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
+                <div className="font-semibold text-slate-900 dark:text-slate-100">3. GitHub Actions İş Akışı</div>
+                <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  .github/workflows/android-build.yml → Actions → TouchAir Android APK
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
