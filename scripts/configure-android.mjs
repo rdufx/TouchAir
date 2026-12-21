@@ -108,11 +108,11 @@ function writeAccessibilityResources() {
 
   const accessibilityXml = `<?xml version="1.0" encoding="utf-8"?>
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeViewFocused"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagDefault"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows"
     android:canPerformGestures="true"
-    android:canRetrieveWindowContent="false"
+    android:canRetrieveWindowContent="true"
     android:description="@string/touchair_accessibility_description"
     android:notificationTimeout="100" />
 `;
@@ -120,7 +120,7 @@ function writeAccessibilityResources() {
 
   const stringsXml = `<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="touchair_accessibility_description">AsafAir uzak touchpad ve el hareketlerinin tablet genelinde tıklama, kaydırma ve sistem tuşlarını çalıştırabilmesi için kullanılır.</string>
+    <string name="touchair_accessibility_description">AsafAir uzak touchpad ve el hareketlerinin tablet ekranının tamamında (tüm uygulamalarda) imleç, tıklama, kaydırma, yakınlaştırma ve sistem tuşlarını çalıştırabilmesi için kullanılır.</string>
 </resources>
 `;
   fs.writeFileSync(path.join(valuesDir, 'touchair_strings.xml'), stringsXml, 'utf8');
@@ -300,7 +300,6 @@ public class AsafAirBackgroundService extends Service {
             }
             running = true;
         } catch (Exception e) {
-            // Fallback to dataSync-only foreground service if Android blocks camera FGS transition
             try {
                 cameraActive = false;
                 Notification fallback = buildNotification(false);
@@ -424,31 +423,153 @@ function writeAccessibilityServiceJava(packageDir, packageLine) {
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.Point;
+import android.graphics.Rect;
 import android.media.AudioManager;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.DisplayMetrics;
+import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.View;
+import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
 
+/**
+ * Full system-wide Android tablet controller:
+ * - Renders a real floating cursor over ALL Android apps via TYPE_ACCESSIBILITY_OVERLAY (no extra permission needed).
+ * - Executes taps, double-taps, long-press right-click, drag-and-drop, 2-finger pinch zoom, smooth scrolling,
+ *   remote keyboard text input, volume/media keys, and global system actions across the entire tablet screen.
+ */
 public class TouchAirAccessibilityService extends AccessibilityService {
     private static volatile TouchAirAccessibilityService instance;
     private static volatile float cursorX = 0.5f;
     private static volatile float cursorY = 0.5f;
+    private static volatile boolean laserMode = false;
+    private static volatile boolean dragLocked = false;
+    private static volatile float dragStartX = 0.5f;
+    private static volatile float dragStartY = 0.5f;
+    private static volatile boolean clickPulse = false;
+
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private static final long CURSOR_IDLE_HIDE_MS = 15000L;
+
+    // Scroll delta accumulator so 60Hz touchpad scroll frames become smooth system swipes
+    private static final Object scrollLock = new Object();
+    private static double pendingScrollX = 0;
+    private static double pendingScrollY = 0;
+    private static boolean scrollScheduled = false;
+
+    private WindowManager windowManager;
+    private CursorOverlayView cursorView;
+    private WindowManager.LayoutParams cursorParams;
+    private boolean overlayAttached = false;
+    private int hotspotPx = 12;
+
+    private final Runnable hideCursorRunnable = () -> {
+        if (cursorView != null) {
+            cursorView.setVisibility(View.INVISIBLE);
+        }
+    };
+
+    private final Runnable clearClickPulseRunnable = () -> {
+        clickPulse = false;
+        if (cursorView != null) {
+            cursorView.invalidate();
+        }
+    };
+
+    private static class CursorOverlayView extends View {
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path arrowPath = new Path();
+        private final float density;
+
+        CursorOverlayView(Context context) {
+            super(context);
+            this.density = context.getResources().getDisplayMetrics().density;
+
+            fillPaint.setStyle(Paint.Style.FILL);
+            strokePaint.setStyle(Paint.Style.STROKE);
+            strokePaint.setStrokeCap(Paint.Cap.ROUND);
+            strokePaint.setStrokeJoin(Paint.Join.ROUND);
+            ringPaint.setStyle(Paint.Style.STROKE);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float d = density;
+            float ox = 5f * d;
+            float oy = 5f * d;
+
+            if (laserMode) {
+                fillPaint.setColor(Color.argb(95, 239, 68, 68));
+                canvas.drawCircle(ox + 9f * d, oy + 9f * d, 11f * d, fillPaint);
+                fillPaint.setColor(Color.rgb(239, 68, 68));
+                canvas.drawCircle(ox + 9f * d, oy + 9f * d, 5.5f * d, fillPaint);
+                strokePaint.setColor(Color.WHITE);
+                strokePaint.setStrokeWidth(1.6f * d);
+                canvas.drawCircle(ox + 9f * d, oy + 9f * d, 5.5f * d, strokePaint);
+                return;
+            }
+
+            // Click pulse or drag-lock ring around pointer tip
+            if (clickPulse || dragLocked) {
+                ringPaint.setColor(dragLocked ? Color.rgb(245, 158, 11) : Color.rgb(16, 185, 129));
+                ringPaint.setStrokeWidth(2.4f * d);
+                canvas.drawCircle(ox, oy, (clickPulse ? 11f : 9f) * d, ringPaint);
+            }
+
+            // Crisp classic mouse arrow with AsafAir emerald trim
+            arrowPath.reset();
+            arrowPath.moveTo(ox, oy);
+            arrowPath.lineTo(ox, oy + 20f * d);
+            arrowPath.lineTo(ox + 5.2f * d, oy + 15.6f * d);
+            arrowPath.lineTo(ox + 9.2f * d, oy + 23.2f * d);
+            arrowPath.lineTo(ox + 12.2f * d, oy + 21.6f * d);
+            arrowPath.lineTo(ox + 8.3f * d, oy + 14.0f * d);
+            arrowPath.lineTo(ox + 14.8f * d, oy + 14.0f * d);
+            arrowPath.close();
+
+            // Outer high-contrast dark outline
+            strokePaint.setColor(Color.argb(235, 6, 10, 14));
+            strokePaint.setStrokeWidth(3.2f * d);
+            canvas.drawPath(arrowPath, strokePaint);
+
+            // Inner white/emerald pointer fill
+            fillPaint.setColor(dragLocked ? Color.rgb(254, 243, 199) : Color.WHITE);
+            canvas.drawPath(arrowPath, fillPaint);
+
+            // Crisp emerald inner accent border
+            strokePaint.setColor(dragLocked ? Color.rgb(245, 158, 11) : Color.rgb(16, 185, 129));
+            strokePaint.setStrokeWidth(1.3f * d);
+            canvas.drawPath(arrowPath, strokePaint);
+        }
+    }
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
+        mainHandler.post(this::attachCursorOverlay);
     }
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // No window scraping required; AsafAir only dispatches user-initiated actions.
+        // Required override; AsafAir only performs explicit user-initiated remote gestures.
     }
 
     @Override
@@ -458,25 +579,199 @@ public class TouchAirAccessibilityService extends AccessibilityService {
 
     @Override
     public void onDestroy() {
-        super.onDestroy();
+        mainHandler.post(this::detachCursorOverlay);
         if (instance == this) {
             instance = null;
         }
+        super.onDestroy();
     }
 
     public static boolean isServiceActive() {
         return instance != null;
     }
 
+    private void attachCursorOverlay() {
+        if (overlayAttached) return;
+        try {
+            windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+            if (windowManager == null) return;
+
+            float density = getResources().getDisplayMetrics().density;
+            int viewSizePx = Math.round(38f * density);
+            hotspotPx = Math.round(5f * density);
+
+            cursorView = new CursorOverlayView(this);
+            int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+
+            cursorParams = new WindowManager.LayoutParams(
+                viewSizePx,
+                viewSizePx,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                flags,
+                PixelFormat.TRANSLUCENT
+            );
+            cursorParams.gravity = Gravity.TOP | Gravity.START;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                cursorParams.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            }
+
+            Point size = getRealScreenSize();
+            cursorParams.x = Math.round(cursorX * size.x) - hotspotPx;
+            cursorParams.y = Math.round(cursorY * size.y) - hotspotPx;
+
+            windowManager.addView(cursorView, cursorParams);
+            overlayAttached = true;
+            scheduleIdleHide();
+        } catch (Exception ignored) {
+            overlayAttached = false;
+        }
+    }
+
+    private void detachCursorOverlay() {
+        mainHandler.removeCallbacks(hideCursorRunnable);
+        mainHandler.removeCallbacks(clearClickPulseRunnable);
+        if (overlayAttached && windowManager != null && cursorView != null) {
+            try {
+                windowManager.removeView(cursorView);
+            } catch (Exception ignored) {
+            }
+        }
+        overlayAttached = false;
+        cursorView = null;
+    }
+
+    private void scheduleIdleHide() {
+        mainHandler.removeCallbacks(hideCursorRunnable);
+        mainHandler.postDelayed(hideCursorRunnable, CURSOR_IDLE_HIDE_MS);
+    }
+
+    private Point getRealScreenSize() {
+        if (windowManager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Rect bounds = windowManager.getMaximumWindowMetrics().getBounds();
+            if (bounds.width() > 0 && bounds.height() > 0) {
+                return new Point(bounds.width(), bounds.height());
+            }
+        }
+        DisplayMetrics dm = new DisplayMetrics();
+        if (windowManager != null) {
+            try {
+                windowManager.getDefaultDisplay().getRealMetrics(dm);
+                if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                    return new Point(dm.widthPixels, dm.heightPixels);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        DisplayMetrics fallback = getResources().getDisplayMetrics();
+        return new Point(Math.max(1, fallback.widthPixels), Math.max(1, fallback.heightPixels));
+    }
+
+    private void refreshCursorOverlayPosition(boolean pulseClick) {
+        if (!overlayAttached) {
+            attachCursorOverlay();
+        }
+        if (!overlayAttached || windowManager == null || cursorView == null || cursorParams == null) return;
+
+        Point size = getRealScreenSize();
+        cursorParams.x = Math.round(cursorX * size.x) - hotspotPx;
+        cursorParams.y = Math.round(cursorY * size.y) - hotspotPx;
+        if (cursorView.getVisibility() != View.VISIBLE) {
+            cursorView.setVisibility(View.VISIBLE);
+        }
+        try {
+            windowManager.updateViewLayout(cursorView, cursorParams);
+        } catch (Exception ignored) {
+        }
+        if (pulseClick) {
+            clickPulse = true;
+            mainHandler.removeCallbacks(clearClickPulseRunnable);
+            mainHandler.postDelayed(clearClickPulseRunnable, 180);
+        }
+        cursorView.invalidate();
+        scheduleIdleHide();
+    }
+
     public static void updateCursor(float normX, float normY) {
-        cursorX = Math.max(0.01f, Math.min(0.99f, normX));
-        cursorY = Math.max(0.01f, Math.min(0.99f, normY));
+        cursorX = Math.max(0.005f, Math.min(0.995f, normX));
+        cursorY = Math.max(0.005f, Math.min(0.995f, normY));
+        final TouchAirAccessibilityService svc = instance;
+        if (svc != null) {
+            mainHandler.post(() -> svc.refreshCursorOverlayPosition(false));
+        }
+    }
+
+    public static void moveCursorDelta(double dx, double dy) {
+        cursorX = (float) Math.max(0.005, Math.min(0.995, cursorX + dx / 520.0));
+        cursorY = (float) Math.max(0.005, Math.min(0.995, cursorY + dy / 360.0));
+        final TouchAirAccessibilityService svc = instance;
+        if (svc != null) {
+            mainHandler.post(() -> svc.refreshCursorOverlayPosition(false));
+        }
+    }
+
+    public static void performScrollDelta(double dx, double dy) {
+        final TouchAirAccessibilityService svc = instance;
+        if (svc == null) return;
+
+        synchronized (scrollLock) {
+            pendingScrollX += dx;
+            pendingScrollY += dy;
+            if (scrollScheduled) return;
+            scrollScheduled = true;
+        }
+
+        mainHandler.postDelayed(() -> {
+            double accX;
+            double accY;
+            synchronized (scrollLock) {
+                accX = pendingScrollX;
+                accY = pendingScrollY;
+                pendingScrollX = 0;
+                pendingScrollY = 0;
+                scrollScheduled = false;
+            }
+            if (Math.abs(accX) < 3 && Math.abs(accY) < 3) return;
+            svc.dispatchScrollAtCursor(accX, accY);
+        }, 85);
+    }
+
+    public static void performTextInput(Context context, String text) {
+        if (text == null || text.isEmpty()) return;
+        final TouchAirAccessibilityService svc = instance;
+        if (svc == null) return;
+
+        mainHandler.post(() -> {
+            AccessibilityNodeInfo focused = svc.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (focused == null) return;
+            try {
+                CharSequence existing = focused.getText();
+                boolean isHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focused.isShowingHintText();
+                String currentText = (existing != null && !isHint) ? existing.toString() : "";
+
+                Bundle args = new Bundle();
+                args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, currentText + text);
+                boolean ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+
+                if (!ok && context != null) {
+                    ClipboardManager cm = (ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("AsafAir", text));
+                        focused.performAction(AccessibilityNodeInfo.ACTION_PASTE);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        });
     }
 
     public static void executeAction(Context context, String action) {
-        if (action == null) return;
+        if (action == null || action.isEmpty()) return;
 
-        AudioManager audio = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+        AudioManager audio = context != null ? (AudioManager) context.getSystemService(Context.AUDIO_SERVICE) : null;
         if (audio != null) {
             switch (action) {
                 case "volume_up":
@@ -511,6 +806,7 @@ public class TouchAirAccessibilityService extends AccessibilityService {
                     svc.performGlobalAction(GLOBAL_ACTION_HOME);
                     break;
                 case "back":
+                case "browser_back":
                     svc.performGlobalAction(GLOBAL_ACTION_BACK);
                     break;
                 case "recents":
@@ -534,25 +830,63 @@ public class TouchAirAccessibilityService extends AccessibilityService {
                         svc.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
                     }
                     break;
+                case "toggle_laser":
+                    laserMode = !laserMode;
+                    svc.refreshCursorOverlayPosition(false);
+                    break;
+                case "drag_lock":
+                    if (!dragLocked) {
+                        dragLocked = true;
+                        dragStartX = cursorX;
+                        dragStartY = cursorY;
+                        svc.refreshCursorOverlayPosition(true);
+                    } else {
+                        dragLocked = false;
+                        svc.performSwipe(dragStartX, dragStartY, cursorX, cursorY, 340);
+                        svc.refreshCursorOverlayPosition(true);
+                    }
+                    break;
                 case "left_click":
-                    svc.performTapAtCursor(60);
+                    if (dragLocked) {
+                        dragLocked = false;
+                        svc.performSwipe(dragStartX, dragStartY, cursorX, cursorY, 340);
+                        svc.refreshCursorOverlayPosition(true);
+                    } else {
+                        svc.refreshCursorOverlayPosition(true);
+                        svc.performTapAtCursor(55);
+                    }
                     break;
                 case "double_click":
-                    svc.performTapAtCursor(50);
+                    svc.refreshCursorOverlayPosition(true);
+                    svc.performDoubleTapAtCursor();
+                    break;
+                case "right_click":
+                    // Long press at cursor opens context menus across Android apps
+                    svc.refreshCursorOverlayPosition(true);
+                    svc.performTapAtCursor(550);
+                    break;
+                case "zoom_in":
+                    svc.refreshCursorOverlayPosition(true);
+                    svc.performPinchZoom(true);
+                    break;
+                case "zoom_out":
+                    svc.refreshCursorOverlayPosition(true);
+                    svc.performPinchZoom(false);
                     break;
                 case "scroll_up":
-                    svc.performSwipe(0.5f, 0.35f, 0.5f, 0.72f, 220);
+                    svc.performSwipe(cursorX, Math.min(0.85f, Math.max(0.2f, cursorY - 0.16f)), cursorX, Math.min(0.92f, cursorY + 0.22f), 220);
                     break;
                 case "scroll_down":
-                    svc.performSwipe(0.5f, 0.72f, 0.5f, 0.35f, 220);
+                    svc.performSwipe(cursorX, Math.min(0.92f, Math.max(0.25f, cursorY + 0.16f)), cursorX, Math.max(0.08f, cursorY - 0.22f), 220);
                     break;
                 case "slide_next":
                 case "next_tab":
-                    svc.performSwipe(0.8f, 0.5f, 0.2f, 0.5f, 200);
+                case "browser_forward":
+                    svc.performSwipe(0.82f, 0.5f, 0.18f, 0.5f, 200);
                     break;
                 case "slide_prev":
                 case "prev_tab":
-                    svc.performSwipe(0.2f, 0.5f, 0.8f, 0.5f, 200);
+                    svc.performSwipe(0.18f, 0.5f, 0.82f, 0.5f, 200);
                     break;
                 default:
                     break;
@@ -565,11 +899,41 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         audio.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, keyCode));
     }
 
+    private void dispatchScrollAtCursor(double accX, double accY) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+        Point size = getRealScreenSize();
+        float cx = Math.max(size.x * 0.12f, Math.min(size.x * 0.88f, cursorX * size.x));
+        float cy = Math.max(size.y * 0.18f, Math.min(size.y * 0.82f, cursorY * size.y));
+
+        float distX;
+        float distY;
+        if (Math.abs(accY) >= Math.abs(accX)) {
+            distX = 0f;
+            float mag = (float) Math.max(120.0, Math.min(size.y * 0.42, Math.abs(accY) * 4.5));
+            // Positive scroll dy = scroll page down = finger drags upward on Android screen
+            distY = accY > 0 ? -mag : mag;
+        } else {
+            distY = 0f;
+            float mag = (float) Math.max(120.0, Math.min(size.x * 0.42, Math.abs(accX) * 4.5));
+            distX = accX > 0 ? -mag : mag;
+        }
+
+        float endX = Math.max(24f, Math.min(size.x - 24f, cx + distX));
+        float endY = Math.max(24f, Math.min(size.y - 24f, cy + distY));
+
+        Path path = new Path();
+        path.moveTo(cx, cy);
+        path.lineTo(endX, endY);
+        GestureDescription.Builder builder = new GestureDescription.Builder();
+        builder.addStroke(new GestureDescription.StrokeDescription(path, 0, 170));
+        dispatchGesture(builder.build(), null, null);
+    }
+
     private void performTapAtCursor(long durationMs) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
-        DisplayMetrics dm = getResources().getDisplayMetrics();
-        float px = cursorX * dm.widthPixels;
-        float py = cursorY * dm.heightPixels;
+        Point size = getRealScreenSize();
+        float px = Math.max(2f, Math.min(size.x - 2f, cursorX * size.x));
+        float py = Math.max(2f, Math.min(size.y - 2f, cursorY * size.y));
         Path path = new Path();
         path.moveTo(px, py);
         GestureDescription.Builder builder = new GestureDescription.Builder();
@@ -577,12 +941,60 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         dispatchGesture(builder.build(), null, null);
     }
 
+    private void performDoubleTapAtCursor() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+        Point size = getRealScreenSize();
+        float px = Math.max(2f, Math.min(size.x - 2f, cursorX * size.x));
+        float py = Math.max(2f, Math.min(size.y - 2f, cursorY * size.y));
+        Path p1 = new Path();
+        p1.moveTo(px, py);
+        Path p2 = new Path();
+        p2.moveTo(px, py);
+        GestureDescription.Builder builder = new GestureDescription.Builder();
+        builder.addStroke(new GestureDescription.StrokeDescription(p1, 0, 45));
+        builder.addStroke(new GestureDescription.StrokeDescription(p2, 110, 45));
+        dispatchGesture(builder.build(), null, null);
+    }
+
+    private void performPinchZoom(boolean zoomIn) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+        Point size = getRealScreenSize();
+        float cx = Math.max(size.x * 0.25f, Math.min(size.x * 0.75f, cursorX * size.x));
+        float cy = Math.max(size.y * 0.25f, Math.min(size.y * 0.75f, cursorY * size.y));
+        float near = Math.min(size.x, size.y) * 0.05f;
+        float far = Math.min(size.x, size.y) * 0.20f;
+
+        float startOff = zoomIn ? near : far;
+        float endOff = zoomIn ? far : near;
+
+        Path finger1 = new Path();
+        finger1.moveTo(cx - startOff, cy - startOff * 0.5f);
+        finger1.lineTo(cx - endOff, cy - endOff * 0.5f);
+
+        Path finger2 = new Path();
+        finger2.moveTo(cx + startOff, cy + startOff * 0.5f);
+        finger2.lineTo(cx + endOff, cy + endOff * 0.5f);
+
+        GestureDescription.Builder builder = new GestureDescription.Builder();
+        builder.addStroke(new GestureDescription.StrokeDescription(finger1, 0, 240));
+        builder.addStroke(new GestureDescription.StrokeDescription(finger2, 0, 240));
+        dispatchGesture(builder.build(), null, null);
+    }
+
     private void performSwipe(float x1, float y1, float x2, float y2, long durationMs) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
-        DisplayMetrics dm = getResources().getDisplayMetrics();
+        Point size = getRealScreenSize();
+        float sx = Math.max(8f, Math.min(size.x - 8f, x1 * size.x));
+        float sy = Math.max(8f, Math.min(size.y - 8f, y1 * size.y));
+        float ex = Math.max(8f, Math.min(size.x - 8f, x2 * size.x));
+        float ey = Math.max(8f, Math.min(size.y - 8f, y2 * size.y));
+        if (Math.hypot(ex - sx, ey - sy) < 4f) {
+            performTapAtCursor(55);
+            return;
+        }
         Path path = new Path();
-        path.moveTo(x1 * dm.widthPixels, y1 * dm.heightPixels);
-        path.lineTo(x2 * dm.widthPixels, y2 * dm.heightPixels);
+        path.moveTo(sx, sy);
+        path.lineTo(ex, ey);
         GestureDescription.Builder builder = new GestureDescription.Builder();
         builder.addStroke(new GestureDescription.StrokeDescription(path, 0, durationMs));
         dispatchGesture(builder.build(), null, null);
@@ -591,7 +1003,7 @@ public class TouchAirAccessibilityService extends AccessibilityService {
 `;
 
   fs.writeFileSync(path.join(packageDir, 'TouchAirAccessibilityService.java'), serviceCode, 'utf8');
-  console.log('Created TouchAirAccessibilityService.java.');
+  console.log('Created TouchAirAccessibilityService.java (system-wide floating cursor + full Android gestures).');
 }
 
 function writeLanTransportJava(packageDir, packageLine) {
@@ -949,6 +1361,30 @@ public class TouchAirLanTransport {
 
                 emitHostPeers();
                 return;
+            }
+
+            // Execute immediately on native Android AccessibilityService (works over ALL apps even when AsafAir is minimized!)
+            switch (type) {
+                case "cursor:delta":
+                    TouchAirAccessibilityService.moveCursorDelta(msg.optDouble("dx", 0), msg.optDouble("dy", 0));
+                    break;
+                case "cursor:absolute":
+                    TouchAirAccessibilityService.updateCursor(
+                        (float) msg.optDouble("x", 0.5),
+                        (float) msg.optDouble("y", 0.5)
+                    );
+                    break;
+                case "cursor:scroll":
+                    TouchAirAccessibilityService.performScrollDelta(msg.optDouble("dx", 0), msg.optDouble("dy", 0));
+                    break;
+                case "action:trigger":
+                    TouchAirAccessibilityService.executeAction(appContext, msg.optString("action", ""));
+                    break;
+                case "text:input":
+                    TouchAirAccessibilityService.performTextInput(appContext, msg.optString("text", ""));
+                    break;
+                default:
+                    break;
             }
 
             msg.put("senderId", peer.id);
@@ -1479,6 +1915,16 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void onCursorMove(double x, double y) {
             TouchAirAccessibilityService.updateCursor((float) x, (float) y);
+        }
+
+        @JavascriptInterface
+        public void onScrollDelta(double dx, double dy) {
+            TouchAirAccessibilityService.performScrollDelta(dx, dy);
+        }
+
+        @JavascriptInterface
+        public void onTextInput(String text) {
+            TouchAirAccessibilityService.performTextInput(getApplicationContext(), text);
         }
 
         @JavascriptInterface

@@ -33,6 +33,8 @@ export interface AndroidNetworkInfo {
 interface TouchAirAndroidBridge {
   onAction?: (json: string) => void;
   onCursorMove?: (x: number, y: number) => void;
+  onScrollDelta?: (dx: number, dy: number) => void;
+  onTextInput?: (text: string) => void;
   isAccessibilityEnabled?: () => boolean;
   openAccessibilitySettings?: () => void;
   openAppDetailsSettings?: () => void;
@@ -444,6 +446,28 @@ export function dispatchNativeCursorBridge(x: number, y: number): void {
     const bridge = getAndroidBridge();
     if (bridge && typeof bridge.onCursorMove === 'function') {
       bridge.onCursorMove(x, y);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function dispatchNativeScrollBridge(dx: number, dy: number): void {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.onScrollDelta === 'function') {
+      bridge.onScrollDelta(dx, dy);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function dispatchNativeTextBridge(text: string): void {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.onTextInput === 'function') {
+      bridge.onTextInput(text);
     }
   } catch {
     // ignore

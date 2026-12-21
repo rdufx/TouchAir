@@ -16,8 +16,11 @@ import { usePairingSocket } from './hooks/usePairingSocket';
 import {
   dispatchNativeActionBridge,
   dispatchNativeCursorBridge,
+  dispatchNativeScrollBridge,
+  dispatchNativeTextBridge,
   generateRoomCode,
   isAndroidAccessibilityEnabled,
+  isAndroidLanBridgeAvailable,
   isAndroidNativeBridgeAvailable,
   loadSavedLanHost,
   loadSavedRoomCode,
@@ -124,8 +127,17 @@ export default function App() {
     saveSettings(next);
   }, []);
 
+  const isNativeLanHost = role === 'tablet' && isAndroidLanBridgeAvailable() && !settings.customServerUrl.trim();
+  const shouldForwardRemoteToNative = role === 'tablet' && !isNativeLanHost;
+
   const applyActionLocally = useCallback(
-    (action: ActionId, source: InputSource, gestureLabel: string, customLabel?: string) => {
+    (
+      action: ActionId,
+      source: InputSource,
+      gestureLabel: string,
+      customLabel?: string,
+      forwardToNative = false
+    ) => {
       if (action === 'none') return;
 
       if (action === 'drag_lock') {
@@ -145,24 +157,30 @@ export default function App() {
 
       setLastActionTick(evt);
       setRecentEvents((prev) => [evt, ...prev].slice(0, 20));
-      dispatchNativeActionBridge({ action, source, gestureLabel, customLabel });
+      if (forwardToNative) {
+        dispatchNativeActionBridge({ action, source, gestureLabel, customLabel });
+      }
     },
     []
   );
 
-  const applyCursorDeltaLocally = useCallback((dx: number, dy: number) => {
+  const applyCursorDeltaLocally = useCallback((dx: number, dy: number, forwardToNative = false) => {
     setCursor((prev) => {
-      const nextX = Math.max(0.02, Math.min(0.98, prev.x + dx / 520));
-      const nextY = Math.max(0.03, Math.min(0.97, prev.y + dy / 360));
-      dispatchNativeCursorBridge(nextX, nextY);
+      const nextX = Math.max(0.01, Math.min(0.99, prev.x + dx / 520));
+      const nextY = Math.max(0.01, Math.min(0.99, prev.y + dy / 360));
+      if (forwardToNative) {
+        dispatchNativeCursorBridge(nextX, nextY);
+      }
       return { ...prev, x: nextX, y: nextY };
     });
   }, []);
 
-  const applyCursorAbsoluteLocally = useCallback((x: number, y: number) => {
-    const nextX = Math.max(0.02, Math.min(0.98, x));
-    const nextY = Math.max(0.03, Math.min(0.97, y));
-    dispatchNativeCursorBridge(nextX, nextY);
+  const applyCursorAbsoluteLocally = useCallback((x: number, y: number, forwardToNative = false) => {
+    const nextX = Math.max(0.01, Math.min(0.99, x));
+    const nextY = Math.max(0.01, Math.min(0.99, y));
+    if (forwardToNative) {
+      dispatchNativeCursorBridge(nextX, nextY);
+    }
     setCursor((prev) => ({
       ...prev,
       x: nextX,
@@ -170,8 +188,11 @@ export default function App() {
     }));
   }, []);
 
-  const applyScrollLocally = useCallback((_dx: number, dy: number) => {
+  const applyScrollLocally = useCallback((dx: number, dy: number, forwardToNative = false) => {
     setScrollOffset((prev) => Math.max(0, Math.min(600, prev + dy)));
+    if (forwardToNative) {
+      dispatchNativeScrollBridge(dx, dy);
+    }
   }, []);
 
   const deviceName = role === 'tablet' ? 'Tablet (Alıcı)' : 'Telefon (Kontrolcü)';
@@ -189,12 +210,17 @@ export default function App() {
     lanHost,
     lanMatchRoomCode,
     onRoomCodeSynced: handleRoomCodeSynced,
-    onCursorDelta: (dx, dy) => applyCursorDeltaLocally(dx, dy),
-    onCursorAbsolute: (x, y) => applyCursorAbsoluteLocally(x, y),
-    onCursorScroll: (dx, dy) => applyScrollLocally(dx, dy),
+    onCursorDelta: (dx, dy) => applyCursorDeltaLocally(dx, dy, shouldForwardRemoteToNative),
+    onCursorAbsolute: (x, y) => applyCursorAbsoluteLocally(x, y, shouldForwardRemoteToNative),
+    onCursorScroll: (dx, dy) => applyScrollLocally(dx, dy, shouldForwardRemoteToNative),
     onRemoteAction: (action, source, gestureLabel, customLabel) =>
-      applyActionLocally(action, source, gestureLabel, customLabel),
-    onTextInput: (text) => setIncomingText(text),
+      applyActionLocally(action, source, gestureLabel, customLabel, shouldForwardRemoteToNative),
+    onTextInput: (text) => {
+      setIncomingText(text);
+      if (shouldForwardRemoteToNative) {
+        dispatchNativeTextBridge(text);
+      }
+    },
     onSettingsSync: (incoming) => {
       setSettings((prev) => {
         const merged: AppSettings = {
@@ -216,7 +242,7 @@ export default function App() {
 
   const handleCursorDelta = useCallback(
     (dx: number, dy: number, source: InputSource) => {
-      applyCursorDeltaLocally(dx, dy);
+      applyCursorDeltaLocally(dx, dy, false);
       socket.sendMessage({ type: 'cursor:delta', dx, dy, source });
     },
     [applyCursorDeltaLocally, socket]
@@ -224,17 +250,19 @@ export default function App() {
 
   const handleAirCursorMove = useCallback(
     (x: number, y: number, source: InputSource) => {
-      applyCursorAbsoluteLocally(x, y);
+      // Tablet's own camera hand tracking controls the real system cursor directly
+      const forwardNative = role === 'tablet' && source === 'tablet_camera';
+      applyCursorAbsoluteLocally(x, y, forwardNative);
       if (source === 'phone_camera') {
         socket.sendMessage({ type: 'cursor:absolute', x, y, source });
       }
     },
-    [applyCursorAbsoluteLocally, socket]
+    [applyCursorAbsoluteLocally, role, socket]
   );
 
   const handleScroll = useCallback(
     (dx: number, dy: number) => {
-      applyScrollLocally(dx, dy);
+      applyScrollLocally(dx, dy, false);
       socket.sendMessage({ type: 'cursor:scroll', dx, dy });
     },
     [applyScrollLocally, socket]
@@ -244,16 +272,20 @@ export default function App() {
     (action: ActionId, source: InputSource, gestureLabel: string) => {
       if (action === 'none') return;
       const customLabel = action === 'custom_shortcut' ? settings.customShortcutLabel : undefined;
-      applyActionLocally(action, source, gestureLabel, customLabel);
-      socket.sendMessage({
-        type: 'action:trigger',
-        action,
-        source,
-        gestureLabel,
-        customLabel,
-      });
+      // Local tablet camera executes natively on tablet; phone sends to tablet over Tailscale/LAN
+      const forwardNative = role === 'tablet' && source === 'tablet_camera';
+      applyActionLocally(action, source, gestureLabel, customLabel, forwardNative);
+      if (source !== 'tablet_camera') {
+        socket.sendMessage({
+          type: 'action:trigger',
+          action,
+          source,
+          gestureLabel,
+          customLabel,
+        });
+      }
     },
-    [applyActionLocally, settings.customShortcutLabel, socket]
+    [applyActionLocally, role, settings.customShortcutLabel, socket]
   );
 
   const handleSendText = useCallback(
@@ -454,20 +486,21 @@ export default function App() {
           </button>
         </div>
 
-        {/* Android APK Accessibility Prompt Banner (shown on Tablet Receiver if not yet granted) */}
+        {/* Android APK Accessibility Status / Prompt Banner on Tablet Receiver */}
         {isNativeAndroid && role === 'tablet' && !accessibilityActive && !accessibilityBannerDismissed && (
-          <div className="mb-4 rounded-2xl bg-white dark:bg-[#16191F] border border-blue-500/40 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="mb-4 rounded-2xl bg-white dark:bg-[#16191F] border border-emerald-500/40 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="text-xs text-slate-700 dark:text-slate-300">
               <span className="font-semibold text-slate-900 dark:text-white">
-                Sistem geneli tablet kontrolü için Erişilebilirlik izni gerekli.
+                Tüm tablet ekranında yüzen imleç ve kontrol için Erişilebilirlik izni gerekli.
               </span>{' '}
-              İzin verdiğinizde telefonunuz diğer tüm Android uygulamalarını da kontrol edebilir.
+              Açtığınızda Ana Ekran, YouTube, Chrome ve tüm Android uygulamalarında gerçek fare imleci, tıklama,
+              kaydırma ve yakınlaştırma çalışır.
             </div>
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => openAndroidAccessibilitySettings()}
-                className="min-h-[36px] px-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+                className="min-h-[36px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
               >
                 İzin Ver
               </button>
@@ -479,6 +512,16 @@ export default function App() {
                 Sonra
               </button>
             </div>
+          </div>
+        )}
+
+        {isNativeAndroid && role === 'tablet' && accessibilityActive && (
+          <div className="mb-4 rounded-2xl bg-white dark:bg-[#16191F] border border-emerald-500/35 px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
+            <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+              Tüm Ekran Tablet Kontrolü Aktif:
+            </span>{' '}
+            AsafAir&apos;i alta alıp istediğiniz uygulamaya (Ana Ekran, YouTube, Chrome) geçebilirsiniz; yüzen imleç ve
+            tüm dokunmatik/el hareketleri doğrudan Android ekranında çalışır.
           </div>
         )}
 
