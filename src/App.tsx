@@ -17,6 +17,8 @@ import {
   canAndroidDrawOverlays,
   dispatchNativeActionBridge,
   dispatchNativeCursorBridge,
+  dispatchNativePointerDownBridge,
+  dispatchNativePointerUpBridge,
   dispatchNativeScrollBridge,
   dispatchNativeTextBridge,
   generateRoomCode,
@@ -104,7 +106,6 @@ export default function App() {
     dragLocked: false,
     laserMode: false,
   });
-  const [scrollOffset, setScrollOffset] = useState(0);
   const [recentEvents, setRecentEvents] = useState<ExecutedActionEvent[]>([]);
   const [lastActionTick, setLastActionTick] = useState<ExecutedActionEvent | null>(null);
   const [incomingText, setIncomingText] = useState('');
@@ -292,11 +293,52 @@ export default function App() {
   }, []);
 
   const applyScrollLocally = useCallback((dx: number, dy: number, forwardToNative = false) => {
-    setScrollOffset((prev) => Math.max(0, Math.min(600, prev + dy)));
     if (forwardToNative) {
       dispatchNativeScrollBridge(dx, dy);
     }
   }, []);
+
+  const applyPointerStateLocally = useCallback(
+    (
+      state: 'down' | 'up',
+      x: number | undefined,
+      y: number | undefined,
+      source: InputSource,
+      forwardToNative = false
+    ) => {
+      const hasCoords = typeof x === 'number' && typeof y === 'number' && Number.isFinite(x) && Number.isFinite(y);
+      const clampedX = hasCoords ? Math.max(0.01, Math.min(0.99, x)) : undefined;
+      const clampedY = hasCoords ? Math.max(0.01, Math.min(0.99, y)) : undefined;
+
+      setCursor((prev) => ({
+        ...prev,
+        x: clampedX ?? prev.x,
+        y: clampedY ?? prev.y,
+        pressed: state === 'down',
+      }));
+
+      if (forwardToNative) {
+        if (state === 'down') {
+          dispatchNativePointerDownBridge(clampedX ?? -1, clampedY ?? -1);
+        } else {
+          dispatchNativePointerUpBridge(clampedX ?? -1, clampedY ?? -1);
+        }
+      }
+
+      if (state === 'down') {
+        const evt: ExecutedActionEvent = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          action: 'left_click',
+          source,
+          gestureLabel: source === 'touchpad' ? '2 Parmak (Çizim / Basılı Hareket)' : 'Kıstırma (Tut & Taşı)',
+          timestamp: Date.now(),
+        };
+        setLastActionTick(evt);
+        setRecentEvents((prev) => [evt, ...prev].slice(0, 20));
+      }
+    },
+    []
+  );
 
   const deviceName = role === 'tablet' ? 'Tablet (Alıcı)' : 'Telefon (Kontrolcü)';
 
@@ -315,6 +357,8 @@ export default function App() {
     onRoomCodeSynced: handleRoomCodeSynced,
     onCursorDelta: (dx, dy) => applyCursorDeltaLocally(dx, dy, shouldForwardRemoteToNative),
     onCursorAbsolute: (x, y) => applyCursorAbsoluteLocally(x, y, shouldForwardRemoteToNative),
+    onPointerDown: (x, y, source) => applyPointerStateLocally('down', x, y, source, shouldForwardRemoteToNative),
+    onPointerUp: (x, y, source) => applyPointerStateLocally('up', x, y, source, shouldForwardRemoteToNative),
     onCursorScroll: (dx, dy) => applyScrollLocally(dx, dy, shouldForwardRemoteToNative),
     onRemoteAction: (action, source, gestureLabel, customLabel) =>
       applyActionLocally(action, source, gestureLabel, customLabel, shouldForwardRemoteToNative),
@@ -361,6 +405,22 @@ export default function App() {
       }
     },
     [applyCursorAbsoluteLocally, role, socket]
+  );
+
+  const handlePointerStateChange = useCallback(
+    (state: 'down' | 'up', x: number | undefined, y: number | undefined, source: InputSource) => {
+      const forwardNative = role === 'tablet' && source === 'tablet_camera';
+      applyPointerStateLocally(state, x, y, source, forwardNative);
+      if (source !== 'tablet_camera') {
+        socket.sendMessage({
+          type: state === 'down' ? 'pointer:down' : 'pointer:up',
+          x,
+          y,
+          source,
+        });
+      }
+    },
+    [applyPointerStateLocally, role, socket]
   );
 
   const handleScroll = useCallback(
@@ -479,7 +539,7 @@ export default function App() {
   const navItems: Array<{ id: NavigationTab; label: string; shortLabel: string; icon: typeof Hand }> = [
     { id: 'touchpad', label: 'Touchpad', shortLabel: 'Touchpad', icon: Hand },
     { id: 'camera', label: 'El Takibi', shortLabel: 'El Takibi', icon: Camera },
-    { id: 'tablet', label: 'Tablet Ekranı', shortLabel: 'Tablet', icon: Tablet },
+    { id: 'tablet', label: 'Tablet Modu', shortLabel: 'Tablet', icon: Tablet },
     { id: 'settings', label: 'Ayarlar', shortLabel: 'Ayarlar', icon: SlidersHorizontal },
   ];
 
@@ -753,72 +813,37 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB 1: TOUCHPAD */}
+        {/* TAB 1: TOUCHPAD (Full-width precision surface without simulated screen preview) */}
         {activeTab === 'touchpad' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-            <div className="lg:col-span-7 flex flex-col">
-              <TouchpadSurface
-                settings={settings}
-                onCursorDelta={handleCursorDelta}
-                onScroll={handleScroll}
-                onTriggerAction={handleTriggerAction}
-                onSendText={handleSendText}
-                onOpenSettings={() => openSettingsSection('touch')}
-              />
-            </div>
-
-            {/* Live Companion Preview on Desktop / Tablet Landscape */}
-            <div className="lg:col-span-5 flex flex-col gap-4">
-              <TabletWorkspace
-                cursor={cursor}
-                scrollOffset={scrollOffset}
-                settings={settings}
-                recentEvents={recentEvents}
-                incomingText={incomingText}
-                lastActionTick={lastActionTick}
-                onUpdateTabletCameraSettings={handleUpdateTabletCamera}
-                onTriggerAction={handleTriggerAction}
-                onAirCursorMove={handleAirCursorMove}
-                onOpenTabletCameraSettings={() => openSettingsSection('tablet_camera')}
-                compactPreview
-              />
-            </div>
+          <div className="max-w-4xl mx-auto">
+            <TouchpadSurface
+              settings={settings}
+              onCursorDelta={handleCursorDelta}
+              onPointerStateChange={handlePointerStateChange}
+              onScroll={handleScroll}
+              onTriggerAction={handleTriggerAction}
+              onSendText={handleSendText}
+              onOpenSettings={() => openSettingsSection('touch')}
+            />
           </div>
         )}
 
-        {/* TAB 2: PHONE CAMERA HAND TRACKING */}
+        {/* TAB 2: PHONE CAMERA HAND TRACKING (Full-width camera workspace) */}
         {activeTab === 'camera' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-            <div className="lg:col-span-7">
-              <HandTrackerCamera
-                source="phone_camera"
-                title="Telefon Kamerası — El Takibi"
-                subtitle="Özel el hareketleriyle eşli tablete komut gönderin ve işaret parmağınızla imleci yönetin"
-                settings={settings.phoneCamera}
-                mappings={settings.phoneHandMappings}
-                customShortcutLabel={settings.customShortcutLabel}
-                onUpdateSettings={handleUpdatePhoneCamera}
-                onTriggerAction={handleTriggerAction}
-                onAirCursorMove={handleAirCursorMove}
-                onOpenSettings={() => openSettingsSection('phone_camera')}
-              />
-            </div>
-
-            <div className="lg:col-span-5">
-              <TabletWorkspace
-                cursor={cursor}
-                scrollOffset={scrollOffset}
-                settings={settings}
-                recentEvents={recentEvents}
-                incomingText={incomingText}
-                lastActionTick={lastActionTick}
-                onUpdateTabletCameraSettings={handleUpdateTabletCamera}
-                onTriggerAction={handleTriggerAction}
-                onAirCursorMove={handleAirCursorMove}
-                onOpenTabletCameraSettings={() => openSettingsSection('tablet_camera')}
-                compactPreview
-              />
-            </div>
+          <div className="max-w-4xl mx-auto">
+            <HandTrackerCamera
+              source="phone_camera"
+              title="Telefon Kamerası — El Takibi"
+              subtitle="Kısa kıstırma: Sol Tık · Uzatıp veya kaydırarak tutma: Basılı tutarak çiz ve taşı"
+              settings={settings.phoneCamera}
+              mappings={settings.phoneHandMappings}
+              customShortcutLabel={settings.customShortcutLabel}
+              onUpdateSettings={handleUpdatePhoneCamera}
+              onTriggerAction={handleTriggerAction}
+              onAirCursorMove={handleAirCursorMove}
+              onPointerStateChange={handlePointerStateChange}
+              onOpenSettings={() => openSettingsSection('phone_camera')}
+            />
           </div>
         )}
 
@@ -826,7 +851,6 @@ export default function App() {
         {activeTab === 'tablet' && (
           <TabletWorkspace
             cursor={cursor}
-            scrollOffset={scrollOffset}
             settings={settings}
             recentEvents={recentEvents}
             incomingText={incomingText}
@@ -834,6 +858,7 @@ export default function App() {
             onUpdateTabletCameraSettings={handleUpdateTabletCamera}
             onTriggerAction={handleTriggerAction}
             onAirCursorMove={handleAirCursorMove}
+            onPointerStateChange={handlePointerStateChange}
             onOpenTabletCameraSettings={() => openSettingsSection('tablet_camera')}
           />
         )}

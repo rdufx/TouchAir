@@ -11,7 +11,7 @@ import {
   Sparkles,
   SwitchCamera,
 } from 'lucide-react';
-import { AirSwipeTracker, classifyHandLandmarks, HAND_CONNECTIONS } from '../lib/handGestures';
+import { classifyHandLandmarks, HAND_CONNECTIONS } from '../lib/handGestures';
 import { startAndroidBackgroundService } from '../lib/storage';
 import {
   getActionDefinition,
@@ -34,6 +34,7 @@ interface HandTrackerCameraProps {
   onUpdateSettings: (patch: Partial<CameraTrackingSettings>) => void;
   onTriggerAction: (action: ActionId, source: InputSource, gestureLabel: string) => void;
   onAirCursorMove?: (x: number, y: number, source: InputSource) => void;
+  onPointerStateChange?: (state: 'down' | 'up', x: number, y: number, source: InputSource) => void;
   onOpenSettings?: () => void;
 }
 
@@ -53,15 +54,13 @@ const PERFORMANCE_ORDER: CameraPerformanceMode[] = ['fast', 'balanced', 'quality
 const GESTURE_LABELS: Record<HandGestureId | 'pointing', string> = {
   open_palm: 'Açık Avuç',
   closed_fist: 'Kapalı Yumruk',
-  pinch_click: 'Kıstırma (Pinch)',
+  pinch_click: 'Kıstırma (Tıkla / Basılı Taşı)',
   victory: 'Zafer İşareti (V)',
   thumbs_up: 'Başparmak Yukarı',
   thumbs_down: 'Başparmak Aşağı',
   three_fingers: 'Üç Parmak',
   four_fingers: 'Dört Parmak',
   rock_sign: 'Rock İşareti',
-  air_swipe_left: 'Havada Sola Kaydır',
-  air_swipe_right: 'Havada Sağa Kaydır',
   pointing: 'İşaret Parmağı (Hava İmleci)',
 };
 
@@ -125,6 +124,7 @@ export function HandTrackerCamera({
   onUpdateSettings,
   onTriggerAction,
   onAirCursorMove,
+  onPointerStateChange,
   onOpenSettings,
 }: HandTrackerCameraProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -132,7 +132,6 @@ export function HandTrackerCamera({
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
   const bgTimerRef = useRef<number | null>(null);
-  const swipeTrackerRef = useRef(new AirSwipeTracker());
 
   const holdStateRef = useRef<{
     gesture: HandGestureId | null;
@@ -142,15 +141,48 @@ export function HandTrackerCamera({
   const lastTriggerTsRef = useRef<number>(0);
   const smoothedCursorRef = useRef<{ x: number; y: number } | null>(null);
 
+  // Two-stage Pinch state machine:
+  // 'pending' (<220ms & still) -> clean single left_click on release
+  // 'dragging' (>=220ms or hand moved) -> real continuous pointer:down + live tracking -> pointer:up on release
+  const pinchStateRef = useRef<{
+    phase: 'idle' | 'pending' | 'dragging';
+    confirmFrames: number;
+    releaseFrames: number;
+    lostHandSinceTs: number;
+    startTs: number;
+    lastReleaseTs: number;
+    startCursorX: number;
+    startCursorY: number;
+    startRawX: number;
+    startRawY: number;
+    offsetX: number;
+    offsetY: number;
+  }>({
+    phase: 'idle',
+    confirmFrames: 0,
+    releaseFrames: 0,
+    lostHandSinceTs: 0,
+    startTs: 0,
+    lastReleaseTs: 0,
+    startCursorX: 0.5,
+    startCursorY: 0.5,
+    startRawX: 0.5,
+    startRawY: 0.5,
+    offsetX: 0,
+    offsetY: 0,
+  });
+
   // Deduplication refs to eliminate unnecessary React re-renders during the video loop
   const uiStateRef = useRef<{
     handDetected: boolean;
     activeGesture: HandGestureId | 'pointing' | null;
     holdBucket: number;
+    pinchHolding: boolean;
   }>({
     handDetected: false,
     activeGesture: null,
     holdBucket: 0,
+    pinchHolding: false,
   });
 
   const settingsRef = useRef(settings);
@@ -161,16 +193,19 @@ export function HandTrackerCamera({
   onTriggerRef.current = onTriggerAction;
   const onAirCursorRef = useRef(onAirCursorMove);
   onAirCursorRef.current = onAirCursorMove;
+  const onPointerStateRef = useRef(onPointerStateChange);
+  onPointerStateRef.current = onPointerStateChange;
 
   const [loadState, setLoadState] = useState<TrackerLoadState>('idle');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [activeGesture, setActiveGesture] = useState<HandGestureId | 'pointing' | null>(null);
   const [holdProgress, setHoldProgress] = useState<number>(0);
+  const [pinchHolding, setPinchHolding] = useState(false);
   const [lastTriggeredText, setLastTriggeredText] = useState<string | null>(null);
   const [handDetected, setHandDetected] = useState(false);
 
   const syncUiIfChanged = useCallback(
-    (detected: boolean, gesture: HandGestureId | 'pointing' | null, progress: number) => {
+    (detected: boolean, gesture: HandGestureId | 'pointing' | null, progress: number, isPinchHold = false) => {
       const bucket = Math.round(progress * 20) / 20; // 5% steps
       const prev = uiStateRef.current;
 
@@ -186,11 +221,43 @@ export function HandTrackerCamera({
         prev.holdBucket = bucket;
         setHoldProgress(bucket);
       }
+      if (prev.pinchHolding !== isPinchHold) {
+        prev.pinchHolding = isPinchHold;
+        setPinchHolding(isPinchHold);
+      }
     },
     []
   );
 
+  const releaseActivePinchIfNeeded = useCallback(
+    (nowTs: number, reportAction = true) => {
+      const ps = pinchStateRef.current;
+      if (ps.phase === 'idle') return;
+      const prevPhase = ps.phase;
+      ps.phase = 'idle';
+      ps.confirmFrames = 0;
+      ps.releaseFrames = 0;
+      ps.lostHandSinceTs = 0;
+      ps.lastReleaseTs = nowTs;
+
+      if (prevPhase === 'dragging') {
+        const pos = smoothedCursorRef.current ?? { x: ps.startCursorX, y: ps.startCursorY };
+        onPointerStateRef.current?.('up', pos.x, pos.y, source);
+        if (reportAction) {
+          setLastTriggeredText('Kıstırma → Tut & Taşı');
+        }
+      } else if (prevPhase === 'pending' && reportAction) {
+        // Short pinch & release = crisp single Left Click with zero accidental drag
+        onAirCursorRef.current?.(ps.startCursorX, ps.startCursorY, source);
+        onTriggerRef.current('left_click', source, 'Kıstırma (Sol Tık)');
+        setLastTriggeredText('Kıstırma → Sol Tık');
+      }
+    },
+    [source]
+  );
+
   const stopCamera = useCallback(() => {
+    releaseActivePinchIfNeeded(performance.now(), false);
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
@@ -208,11 +275,13 @@ export function HandTrackerCamera({
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
-    swipeTrackerRef.current.reset();
     holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
+    pinchStateRef.current.confirmFrames = 0;
+    pinchStateRef.current.releaseFrames = 0;
+    pinchStateRef.current.lostHandSinceTs = 0;
     smoothedCursorRef.current = null;
-    syncUiIfChanged(false, null, 0);
-  }, [syncUiIfChanged]);
+    syncUiIfChanged(false, null, 0, false);
+  }, [releaseActivePinchIfNeeded, syncUiIfChanged]);
 
   const perfMode: CameraPerformanceMode = settings.performanceMode ?? 'fast';
   const preset = PERFORMANCE_PRESETS[perfMode] ?? PERFORMANCE_PRESETS.fast;
@@ -323,9 +392,25 @@ export function HandTrackerCamera({
             ctx.clearRect(0, 0, canvas.width, canvas.height);
           }
 
+          const mapCameraPointToScreen = (pt: { x: number; y: number }, mirror: boolean) => {
+            const rawX = mirror ? 1 - pt.x : pt.x;
+            const rawY = pt.y;
+            return {
+              x: Math.max(0.01, Math.min(0.99, (rawX - 0.14) / 0.72)),
+              y: Math.max(0.01, Math.min(0.99, (rawY - 0.14) / 0.72)),
+            };
+          };
+
           if (result.landmarks && result.landmarks.length > 0) {
             const lm = result.landmarks[0];
-            const classified = classifyHandLandmarks(lm);
+            const ps = pinchStateRef.current;
+            ps.lostHandSinceTs = 0;
+
+            const pinchAction = mappingsRef.current.pinch_click;
+            const pinchIsInteractiveDrag = pinchAction === 'left_click' || pinchAction === 'drag_lock';
+            const isPinchEngaged = ps.phase !== 'idle';
+            const isPinchDragging = ps.phase === 'dragging';
+            const classified = classifyHandLandmarks(lm, isPinchEngaged);
 
             // Batched skeleton rendering (skipped while in background to save battery)
             if (shouldDrawSkeleton) {
@@ -338,8 +423,12 @@ export function HandTrackerCamera({
               }
 
               ctx.beginPath();
-              ctx.strokeStyle = 'rgba(59, 130, 246, 0.85)';
-              ctx.lineWidth = 2;
+              ctx.strokeStyle = isPinchDragging
+                ? 'rgba(16, 185, 129, 0.95)'
+                : isPinchEngaged
+                  ? 'rgba(245, 158, 11, 0.9)'
+                  : 'rgba(59, 130, 246, 0.85)';
+              ctx.lineWidth = isPinchDragging ? 2.6 : 2;
               for (let c = 0; c < HAND_CONNECTIONS.length; c++) {
                 const [sIdx, eIdx] = HAND_CONNECTIONS[c];
                 ctx.moveTo(lm[sIdx].x * w, lm[sIdx].y * h);
@@ -372,47 +461,108 @@ export function HandTrackerCamera({
               }
               ctx.fill();
 
+              // Live emerald/amber pinch indicator ring between thumb & index tip while pinching
+              if (classified.isPinching || isPinchEngaged) {
+                const px = classified.pinchPoint.x * w;
+                const py = classified.pinchPoint.y * h;
+                ctx.beginPath();
+                ctx.strokeStyle = isPinchDragging ? '#10B981' : '#F59E0B';
+                ctx.fillStyle = isPinchDragging ? 'rgba(6, 95, 70, 0.45)' : 'rgba(245, 158, 11, 0.25)';
+                ctx.lineWidth = 3;
+                ctx.arc(px, py, isPinchDragging ? 14 : 10, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.stroke();
+              }
+
               ctx.restore();
             }
 
-            // Air swipe tracking (when open palm or four fingers)
-            if (classified.gesture === 'open_palm' || classified.gesture === 'four_fingers') {
-              const swipe = swipeTrackerRef.current.push(
-                classified.palmCenter.x,
-                classified.palmCenter.y,
-                now,
-                cfg.mirror
-              );
-              if (swipe && now - lastTriggerTsRef.current >= cfg.cooldownMs) {
-                const action = mappingsRef.current[swipe];
-                if (action && action !== 'none') {
-                  lastTriggerTsRef.current = now;
-                  holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
-                  syncUiIfChanged(true, swipe, 0);
-                  const def = getActionDefinition(action);
-                  setLastTriggeredText(`${GESTURE_LABELS[swipe]} → ${def.label}`);
-                  onTriggerRef.current(action, source, GESTURE_LABELS[swipe]);
+            // TWO-STAGE PINCH CLICK vs CONTINUOUS HOLD/DRAG:
+            // - Short pinch (< 220ms and minimal movement) -> crisp single Left Click on release.
+            // - Held >= 220ms OR hand moved while pinched -> real continuous press-and-hold + live tracking.
+            if (pinchIsInteractiveDrag && (classified.isPinching || isPinchEngaged)) {
+              holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
+
+              const mappedPinch = mapCameraPointToScreen(classified.pinchPoint, cfg.mirror);
+
+              if (classified.isPinching) {
+                ps.releaseFrames = 0;
+                if (ps.phase === 'idle') {
+                  if (now - ps.lastReleaseTs >= 110) {
+                    ps.confirmFrames += 1;
+                    if (ps.confirmFrames >= 2) {
+                      const anchor = smoothedCursorRef.current ?? mappedPinch;
+                      ps.phase = 'pending';
+                      ps.startTs = now;
+                      ps.startCursorX = anchor.x;
+                      ps.startCursorY = anchor.y;
+                      ps.startRawX = mappedPinch.x;
+                      ps.startRawY = mappedPinch.y;
+                      ps.offsetX = anchor.x - mappedPinch.x;
+                      ps.offsetY = anchor.y - mappedPinch.y;
+                      smoothedCursorRef.current = { x: anchor.x, y: anchor.y };
+                    }
+                  }
+                  syncUiIfChanged(true, 'pinch_click', ps.phase === 'pending' ? 0.25 : 0, false);
+                } else if (ps.phase === 'pending') {
+                  const elapsedHold = now - ps.startTs;
+                  const deltaFromStart = Math.hypot(
+                    mappedPinch.x - ps.startRawX,
+                    mappedPinch.y - ps.startRawY
+                  );
+                  const HOLD_PROMOTE_MS = 220;
+
+                  if (elapsedHold >= HOLD_PROMOTE_MS || deltaFromStart >= 0.024) {
+                    ps.phase = 'dragging';
+                    onPointerStateRef.current?.('down', ps.startCursorX, ps.startCursorY, source);
+                    const targetX = Math.max(0.01, Math.min(0.99, mappedPinch.x + ps.offsetX));
+                    const targetY = Math.max(0.01, Math.min(0.99, mappedPinch.y + ps.offsetY));
+                    smoothedCursorRef.current = { x: targetX, y: targetY };
+                    onAirCursorRef.current?.(targetX, targetY, source);
+                    syncUiIfChanged(true, 'pinch_click', 1, true);
+                  } else {
+                    syncUiIfChanged(true, 'pinch_click', Math.min(0.95, elapsedHold / HOLD_PROMOTE_MS), false);
+                  }
+                } else {
+                  // Actively holding click & tracking cursor continuously
+                  const targetX = Math.max(0.01, Math.min(0.99, mappedPinch.x + ps.offsetX));
+                  const targetY = Math.max(0.01, Math.min(0.99, mappedPinch.y + ps.offsetY));
+                  const prev = smoothedCursorRef.current ?? { x: targetX, y: targetY };
+                  const smoothX = prev.x + (targetX - prev.x) * 0.48;
+                  const smoothY = prev.y + (targetY - prev.y) * 0.48;
+                  smoothedCursorRef.current = { x: smoothX, y: smoothY };
+                  onAirCursorRef.current?.(smoothX, smoothY, source);
+                  syncUiIfChanged(true, 'pinch_click', 1, true);
+                }
+              } else if (isPinchEngaged) {
+                // Confirm release across 2 consecutive frames so fast movement doesn't drop mid-drag
+                ps.releaseFrames += 1;
+                if (ps.releaseFrames >= 2) {
+                  releaseActivePinchIfNeeded(now, true);
+                  syncUiIfChanged(true, null, 0, false);
+                } else {
+                  syncUiIfChanged(true, 'pinch_click', isPinchDragging ? 1 : 0.4, isPinchDragging);
                 }
               }
+
+              scheduleNext();
+              return;
             } else {
-              swipeTrackerRef.current.reset();
+              ps.confirmFrames = 0;
+              ps.releaseFrames = 0;
             }
 
             // Air cursor mode when pointing with index finger
             if (classified.isPointing && cfg.airCursorEnabled) {
-              const rawX = cfg.mirror ? 1 - classified.indexTip.x : classified.indexTip.x;
-              const rawY = classified.indexTip.y;
-              const mappedX = Math.max(0, Math.min(1, (rawX - 0.14) / 0.72));
-              const mappedY = Math.max(0, Math.min(1, (rawY - 0.14) / 0.72));
-
-              const prev = smoothedCursorRef.current ?? { x: mappedX, y: mappedY };
-              const smoothX = prev.x + (mappedX - prev.x) * 0.4;
-              const smoothY = prev.y + (mappedY - prev.y) * 0.4;
+              const mapped = mapCameraPointToScreen(classified.indexTip, cfg.mirror);
+              const prev = smoothedCursorRef.current ?? mapped;
+              const smoothX = prev.x + (mapped.x - prev.x) * 0.42;
+              const smoothY = prev.y + (mapped.y - prev.y) * 0.42;
               smoothedCursorRef.current = { x: smoothX, y: smoothY };
 
               onAirCursorRef.current?.(smoothX, smoothY, source);
               holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
-              syncUiIfChanged(true, 'pointing', 0);
+              syncUiIfChanged(true, 'pointing', 0, false);
             } else if (
               classified.gesture &&
               classified.gesture !== 'pointing' &&
@@ -424,11 +574,11 @@ export function HandTrackerCamera({
               if (mappedAction && mappedAction !== 'none') {
                 if (holdStateRef.current.gesture !== detectedId) {
                   holdStateRef.current = { gesture: detectedId, startTs: now, triggered: false };
-                  syncUiIfChanged(true, detectedId, 0);
+                  syncUiIfChanged(true, detectedId, 0, false);
                 } else if (!holdStateRef.current.triggered) {
                   const elapsed = now - holdStateRef.current.startTs;
                   const pct = Math.min(1, elapsed / cfg.holdDurationMs);
-                  syncUiIfChanged(true, detectedId, pct);
+                  syncUiIfChanged(true, detectedId, pct, false);
 
                   if (pct >= 1 && now - lastTriggerTsRef.current >= cfg.cooldownMs) {
                     holdStateRef.current.triggered = true;
@@ -440,16 +590,26 @@ export function HandTrackerCamera({
                   }
                 }
               } else {
-                syncUiIfChanged(true, detectedId, 0);
+                syncUiIfChanged(true, detectedId, 0, false);
               }
             } else {
               holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
-              syncUiIfChanged(true, null, 0);
+              syncUiIfChanged(true, null, 0, false);
             }
           } else {
+            // If hand leaves camera frame while pinching, tolerate brief 180ms occlusion then release safely
+            const ps = pinchStateRef.current;
+            ps.confirmFrames = 0;
+            if (ps.phase !== 'idle') {
+              if (ps.lostHandSinceTs === 0) {
+                ps.lostHandSinceTs = now;
+              } else if (now - ps.lostHandSinceTs > 180) {
+                releaseActivePinchIfNeeded(now, true);
+              }
+            }
             holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
-            swipeTrackerRef.current.reset();
-            syncUiIfChanged(false, null, 0);
+            const stillDragging = ps.phase === 'dragging';
+            syncUiIfChanged(false, stillDragging ? 'pinch_click' : null, stillDragging ? 1 : 0, stillDragging);
           }
 
           scheduleNext();
@@ -499,6 +659,7 @@ export function HandTrackerCamera({
     preset.width,
     preset.height,
     preset.fps,
+    releaseActivePinchIfNeeded,
     stopCamera,
     syncUiIfChanged,
     source,
@@ -626,12 +787,29 @@ export function HandTrackerCamera({
                 <span className="font-mono tabular-nums">{preset.fps} FPS</span>
               </div>
               <div className="text-sm font-semibold text-white truncate mt-0.5">
-                {activeGesture ? GESTURE_LABELS[activeGesture] : 'Kameraya el işareti gösterin'}
+                {pinchHolding
+                  ? 'Kıstırma Tutuluyor — Çiz / Taşı'
+                  : activeGesture === 'pinch_click'
+                    ? 'Kıstırma — Bırak: Tıkla · Tut: Taşı'
+                    : activeGesture
+                      ? GESTURE_LABELS[activeGesture]
+                      : 'Kameraya el işareti gösterin'}
               </div>
-              {activeMappedAction && activeMappedAction.id !== 'none' && (
-                <div className="text-xs text-blue-300 truncate">
-                  Komut: {activeMappedAction.id === 'custom_shortcut' ? customShortcutLabel : activeMappedAction.label}
+              {pinchHolding ? (
+                <div className="text-xs text-emerald-300 truncate">
+                  Basılı tutuluyor · Parmakları açınca bırakılır
                 </div>
+              ) : activeGesture === 'pinch_click' ? (
+                <div className="text-xs text-amber-300 truncate">
+                  Kısa bırakırsan Sol Tık, basılı tutarsan taşıma başlar
+                </div>
+              ) : (
+                activeMappedAction &&
+                activeMappedAction.id !== 'none' && (
+                  <div className="text-xs text-blue-300 truncate">
+                    Komut: {activeMappedAction.id === 'custom_shortcut' ? customShortcutLabel : activeMappedAction.label}
+                  </div>
+                )
               )}
             </div>
 
@@ -644,7 +822,7 @@ export function HandTrackerCamera({
                     cy="22"
                     r="18"
                     fill="none"
-                    stroke="#3B82F6"
+                    stroke={pinchHolding ? '#10B981' : '#3B82F6'}
                     strokeWidth="4"
                     strokeDasharray={113.1}
                     strokeDashoffset={113.1 * (1 - holdProgress)}
@@ -652,7 +830,7 @@ export function HandTrackerCamera({
                   />
                 </svg>
                 <span className="absolute text-[10px] font-mono tabular-nums text-white font-semibold">
-                  {Math.round(holdProgress * 100)}%
+                  {pinchHolding ? 'TUT' : `${Math.round(holdProgress * 100)}%`}
                 </span>
               </div>
             )}

@@ -34,7 +34,10 @@ export interface HandDetectionResult {
   gesture: HandGestureId | 'pointing' | null;
   confidence: number;
   isPointing: boolean;
+  isPinching: boolean;
+  pinchRatio: number;
   indexTip: { x: number; y: number };
+  pinchPoint: { x: number; y: number };
   palmCenter: { x: number; y: number };
   extendedCount: number;
 }
@@ -80,7 +83,10 @@ function isThumbExtended(landmarks: NormalizedLandmark[]): boolean {
   return tipToIndexMcp > palmWidth * 0.58 && tipToWrist > ipToWrist * 1.03 && tipToWrist > mcpToWrist * 1.1;
 }
 
-export function classifyHandLandmarks(landmarks: NormalizedLandmark[]): HandDetectionResult {
+export function classifyHandLandmarks(
+  landmarks: NormalizedLandmark[],
+  wasPinching = false
+): HandDetectionResult {
   const wrist = landmarks[0];
   const thumbTip = landmarks[4];
   const thumbIp = landmarks[3];
@@ -106,13 +112,25 @@ export function classifyHandLandmarks(landmarks: NormalizedLandmark[]): HandDete
     y: (wrist.y + indexMcp.y + middleMcp.y + pinkyMcp.y) / 4,
   };
 
+  const pinchPoint = {
+    x: (thumbTip.x + indexTip.x) * 0.5,
+    y: (thumbTip.y + indexTip.y) * 0.5,
+  };
+
+  // Hysteresis prevents accidental drop-and-regrab jitter while dragging across the screen:
+  // Engage pinch easily (< 0.31), stay pinched while moving until fingers clearly open (>= 0.42).
+  const isClosedFistPose = !indexOpen && !middleOpen && !ringOpen && !pinkyOpen && !thumbOpen;
+  const isPinching = wasPinching
+    ? pinchDist < 0.42 && !(thumbOpen && indexOpen && middleOpen && ringOpen && pinkyOpen && pinchDist > 0.36)
+    : pinchDist < 0.31 && !isClosedFistPose;
+
   let gesture: HandGestureId | 'pointing' | null = null;
   let confidence = 0.85;
 
-  // 1. Pinch detection (thumb tip close to index tip)
-  if (pinchDist < 0.28 && (middleOpen || ringOpen || !pinkyOpen)) {
+  // 1. Pinch detection (thumb tip + index tip brought together for click & continuous drag)
+  if (isPinching) {
     gesture = 'pinch_click';
-    confidence = Math.min(0.98, 0.72 + (0.28 - pinchDist) * 1.2);
+    confidence = Math.min(0.98, 0.78 + Math.max(0, 0.42 - pinchDist) * 0.8);
   }
   // 2. Open Palm (all 5 fingers open)
   else if (thumbOpen && indexOpen && middleOpen && ringOpen && pinkyOpen) {
@@ -169,56 +187,11 @@ export function classifyHandLandmarks(landmarks: NormalizedLandmark[]): HandDete
     gesture,
     confidence,
     isPointing: gesture === 'pointing',
+    isPinching,
+    pinchRatio: pinchDist,
     indexTip: { x: indexTip.x, y: indexTip.y },
+    pinchPoint,
     palmCenter,
     extendedCount,
   };
-}
-
-export interface MotionSample {
-  x: number;
-  y: number;
-  ts: number;
-}
-
-export class AirSwipeTracker {
-  private samples: MotionSample[] = [];
-  private lastSwipeTs = 0;
-
-  push(x: number, y: number, ts: number, mirrored: boolean): 'air_swipe_left' | 'air_swipe_right' | null {
-    this.samples.push({ x, y, ts });
-    const cutoff = ts - 260;
-    while (this.samples.length > 0 && this.samples[0].ts < cutoff) {
-      this.samples.shift();
-    }
-
-    if (this.samples.length < 4 || ts - this.lastSwipeTs < 750) {
-      return null;
-    }
-
-    const first = this.samples[0];
-    const last = this.samples[this.samples.length - 1];
-    const dt = last.ts - first.ts;
-    if (dt < 80) return null;
-
-    let dx = last.x - first.x;
-    const dy = Math.abs(last.y - first.y);
-
-    // If mirrored video, horizontal visual movement is inverted relative to raw normalized x
-    if (mirrored) {
-      dx = -dx;
-    }
-
-    if (Math.abs(dx) > 0.24 && Math.abs(dx) > dy * 1.65) {
-      this.lastSwipeTs = ts;
-      this.samples = [];
-      return dx > 0 ? 'air_swipe_right' : 'air_swipe_left';
-    }
-
-    return null;
-  }
-
-  reset(): void {
-    this.samples = [];
-  }
 }

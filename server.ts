@@ -228,6 +228,21 @@ async function startServer() {
           );
           break;
         }
+        case 'pointer:down':
+        case 'pointer:up': {
+          broadcastToRoom(
+            room,
+            {
+              type: msg.type,
+              x: typeof msg.x === 'number' && Number.isFinite(msg.x) ? clampNumber(msg.x, 0, 1) : undefined,
+              y: typeof msg.y === 'number' && Number.isFinite(msg.y) ? clampNumber(msg.y, 0, 1) : undefined,
+              source: msg.source === 'phone_camera' || msg.source === 'tablet_camera' ? msg.source : 'touchpad',
+              senderId: client.id,
+            },
+            client.id
+          );
+          break;
+        }
         case 'cursor:scroll': {
           broadcastToRoom(
             room,

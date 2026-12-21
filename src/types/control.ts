@@ -25,9 +25,7 @@ export type HandGestureId =
   | 'thumbs_down'
   | 'three_fingers'
   | 'four_fingers'
-  | 'rock_sign'
-  | 'air_swipe_left'
-  | 'air_swipe_right';
+  | 'rock_sign';
 
 export type ActionId =
   | 'none'
@@ -87,6 +85,7 @@ export interface GestureMetadata {
 export interface TouchpadSettings {
   sensitivity: number; // 0.5 - 3.0
   scrollSpeed: number; // 0.5 - 2.5
+  twoFingerDrawMode: boolean; // 2-finger drag = continuous press-and-hold draw/move mode
   naturalScroll: boolean;
   tapToClick: boolean;
   hapticFeedback: boolean;
@@ -153,6 +152,8 @@ export type WsClientMessage =
   | { type: 'room:join'; roomCode: string; role: DeviceRole; deviceName: string }
   | { type: 'cursor:delta'; dx: number; dy: number; source: InputSource }
   | { type: 'cursor:absolute'; x: number; y: number; source: InputSource }
+  | { type: 'pointer:down'; x?: number; y?: number; source: InputSource }
+  | { type: 'pointer:up'; x?: number; y?: number; source: InputSource }
   | { type: 'cursor:scroll'; dx: number; dy: number }
   | { type: 'action:trigger'; action: ActionId; source: InputSource; gestureLabel: string; customLabel?: string }
   | { type: 'text:input'; text: string }
@@ -164,6 +165,8 @@ export type WsServerMessage =
   | { type: 'room:peers'; peers: RoomPeer[] }
   | { type: 'cursor:delta'; dx: number; dy: number; source: InputSource; senderId: string }
   | { type: 'cursor:absolute'; x: number; y: number; source: InputSource; senderId: string }
+  | { type: 'pointer:down'; x?: number; y?: number; source: InputSource; senderId: string }
+  | { type: 'pointer:up'; x?: number; y?: number; source: InputSource; senderId: string }
   | { type: 'cursor:scroll'; dx: number; dy: number; senderId: string }
   | { type: 'action:trigger'; action: ActionId; source: InputSource; gestureLabel: string; customLabel?: string; senderId: string }
   | { type: 'text:input'; text: string; senderId: string }
@@ -228,15 +231,17 @@ export const TOUCH_GESTURES: GestureMetadata[] = [
 export const HAND_GESTURES: GestureMetadata[] = [
   { id: 'open_palm', label: 'Açık Avuç (5 Parmak)', description: 'Tüm parmaklar açık şekilde kameraya gösterme' },
   { id: 'closed_fist', label: 'Kapalı Yumruk', description: 'Tüm parmaklar kapalı yumruk pozisyonu' },
-  { id: 'pinch_click', label: 'Başparmak-İşaret Kıstırma', description: 'Başparmak ve işaret parmağı uçlarını birleştirme' },
+  {
+    id: 'pinch_click',
+    label: 'Başparmak-İşaret Kıstırma (Tıkla / Basılı Taşı)',
+    description: 'Kısa kıstırıp bırak: Sol Tık · Uzatıp veya kaydırarak tut: Basılı tutarak sürükle / çiz',
+  },
   { id: 'victory', label: 'Zafer İşareti (V)', description: 'İşaret ve orta parmak açık, diğerleri kapalı' },
   { id: 'thumbs_up', label: 'Başparmak Yukarı', description: 'Sadece başparmak yukarı yönlü açık' },
   { id: 'thumbs_down', label: 'Başparmak Aşağı', description: 'Sadece başparmak aşağı yönlü açık' },
   { id: 'three_fingers', label: 'Üç Parmak', description: 'İşaret, orta ve yüzük parmağı açık' },
   { id: 'four_fingers', label: 'Dört Parmak', description: 'Başparmak hariç dört parmak açık' },
   { id: 'rock_sign', label: 'Rock İşareti', description: 'İşaret ve serçe parmak açık' },
-  { id: 'air_swipe_left', label: 'Havada Sola Kaydırma', description: 'Açık eli kameranın önünde hızlıca sola savurma' },
-  { id: 'air_swipe_right', label: 'Havada Sağa Kaydırma', description: 'Açık eli kameranın önünde hızlıca sağa savurma' },
 ];
 
 export const DEFAULT_TOUCH_MAPPINGS: Record<TouchGestureId, ActionId> = {
@@ -264,14 +269,13 @@ export const DEFAULT_HAND_MAPPINGS: Record<HandGestureId, ActionId> = {
   three_fingers: 'recents',
   four_fingers: 'notifications',
   rock_sign: 'toggle_laser',
-  air_swipe_left: 'slide_prev',
-  air_swipe_right: 'slide_next',
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
   touchpad: {
     sensitivity: 1.4,
     scrollSpeed: 1.2,
+    twoFingerDrawMode: true,
     naturalScroll: true,
     tapToClick: true,
     hapticFeedback: true,

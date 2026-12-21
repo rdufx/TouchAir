@@ -441,6 +441,7 @@ export function SettingsView({
 
             <div className="flex flex-wrap gap-x-5 gap-y-2.5 pt-1">
               {[
+                { key: 'twoFingerDrawMode' as const, label: '2 parmak sürükleme: Çizim / Basılı Tutarak Hareket Modu' },
                 { key: 'tapToClick' as const, label: 'Dokunarak tıkla' },
                 { key: 'naturalScroll' as const, label: 'Doğal kaydırma yönü' },
                 { key: 'hapticFeedback' as const, label: 'Titreşim geri bildirimi' },
@@ -453,14 +454,14 @@ export function SettingsView({
                 >
                   <input
                     type="checkbox"
-                    checked={settings.touchpad[item.key]}
+                    checked={Boolean(settings.touchpad[item.key])}
                     onChange={(e) =>
                       onChangeSettings({
                         ...settings,
                         touchpad: { ...settings.touchpad, [item.key]: e.target.checked },
                       })
                     }
-                    className="w-4 h-4 rounded accent-blue-600"
+                    className="w-4 h-4 rounded accent-emerald-600"
                   />
                   {item.label}
                 </label>

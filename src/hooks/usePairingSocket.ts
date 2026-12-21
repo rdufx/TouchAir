@@ -39,6 +39,8 @@ interface UsePairingSocketOptions {
   onRoomCodeSynced?: (code: string) => void;
   onCursorDelta?: (dx: number, dy: number, source: InputSource) => void;
   onCursorAbsolute?: (x: number, y: number, source: InputSource) => void;
+  onPointerDown?: (x: number | undefined, y: number | undefined, source: InputSource) => void;
+  onPointerUp?: (x: number | undefined, y: number | undefined, source: InputSource) => void;
   onCursorScroll?: (dx: number, dy: number) => void;
   onRemoteAction?: (action: ActionId, source: InputSource, gestureLabel: string, customLabel?: string) => void;
   onTextInput?: (text: string) => void;
@@ -132,6 +134,12 @@ export function usePairingSocket(options: UsePairingSocketOptions) {
         break;
       case 'cursor:absolute':
         callbacksRef.current.onCursorAbsolute?.(data.x, data.y, data.source);
+        break;
+      case 'pointer:down':
+        callbacksRef.current.onPointerDown?.(data.x, data.y, data.source);
+        break;
+      case 'pointer:up':
+        callbacksRef.current.onPointerUp?.(data.x, data.y, data.source);
         break;
       case 'cursor:scroll':
         callbacksRef.current.onCursorScroll?.(data.dx, data.dy);

@@ -493,6 +493,9 @@ import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * Full system-wide Android tablet controller for AsafAir:
  * - Renders a crisp, high-contrast DARK GREEN hardware-accelerated floating cursor on a single full-screen
@@ -510,6 +513,9 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private static volatile boolean dragLocked = false;
     private static volatile float dragStartX = 0.5f;
     private static volatile float dragStartY = 0.5f;
+    private static volatile boolean pointerPressed = false;
+    private static volatile float pressStartX = 0.5f;
+    private static volatile float pressStartY = 0.5f;
     private static volatile boolean peerConnected = false;
     private static volatile long clickPulseStartMs = 0L;
     private static volatile float clickPulseX = 0.5f;
@@ -519,6 +525,8 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
     private static final long CURSOR_IDLE_HIDE_MS = 90000L;
     private static final long CLICK_PULSE_DURATION_MS = 340L;
+    private static final long POINTER_STALE_RELEASE_MS = 6000L;
+    private static final long DRAG_SEGMENT_MS = 20L;
 
     // Scroll delta accumulator so 60Hz touchpad scroll frames become smooth system swipes
     private static final Object scrollLock = new Object();
@@ -526,13 +534,48 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private static double pendingScrollY = 0;
     private static boolean scrollScheduled = false;
 
+    // Multi-point curve buffer so fast Samsung Notes strokes & 3D rotations stay silky smooth
+    private static final Object dragPathLock = new Object();
+    private static final List<float[]> pendingDragPoints = new ArrayList<>();
+
     private WindowManager overlayWindowManager;
     private FullScreenCursorView cursorView;
     private boolean overlayAttached = false;
 
+    // Real-time continuous touch-drag gesture state (Android 8.0+ / API 26+ StrokeDescription.continueStroke)
+    private GestureDescription.StrokeDescription activeTouchStroke = null;
+    private float activeTouchPxX = 0f;
+    private float activeTouchPxY = 0f;
+    private boolean touchPumpRunning = false;
+
     private final Runnable hideCursorRunnable = () -> {
-        if (!peerConnected && !dragLocked && cursorView != null) {
+        if (!peerConnected && !dragLocked && !pointerPressed && cursorView != null) {
             cursorView.setVisibility(View.INVISIBLE);
+        }
+    };
+
+    private final Runnable stalePointerReleaseRunnable = () -> {
+        if (pointerPressed) {
+            pointerPressed = false;
+            if (cursorView != null) {
+                cursorView.postInvalidateOnAnimation();
+            }
+            scheduleIdleHide();
+        }
+    };
+
+    private final GestureResultCallback continuousTouchCallback = new GestureResultCallback() {
+        @Override
+        public void onCompleted(GestureDescription gestureDescription) {
+            mainHandler.post(() -> pumpNextTouchSegment());
+        }
+
+        @Override
+        public void onCancelled(GestureDescription gestureDescription) {
+            mainHandler.post(() -> {
+                activeTouchStroke = null;
+                touchPumpRunning = false;
+            });
         }
     };
 
@@ -598,19 +641,14 @@ public class TouchAirAccessibilityService extends AccessibilityService {
                 postInvalidateOnAnimation();
             }
 
-            // 2. Drag-lock origin indicator + glowing active ring
-            if (dragLocked) {
-                float dsx = Math.max(2f, Math.min(w - 2f, dragStartX * w));
-                float dsy = Math.max(2f, Math.min(h - 2f, dragStartY * h));
-                ringPaint.setColor(Color.argb(180, 16, 185, 129));
-                ringPaint.setStrokeWidth(2.0f * d);
-                canvas.drawLine(dsx, dsy, tipX, tipY, ringPaint);
-                dotPaint.setColor(Color.rgb(6, 95, 70));
-                canvas.drawCircle(dsx, dsy, 5f * d, dotPaint);
+            // 2. Active draw / press-and-hold halo ring around the dark-green cursor tip
+            if (pointerPressed || dragLocked) {
+                dotPaint.setColor(Color.argb(85, 6, 95, 70));
+                canvas.drawCircle(tipX, tipY, 13.5f * d, dotPaint);
 
-                ringPaint.setColor(Color.rgb(245, 158, 11));
-                ringPaint.setStrokeWidth(2.6f * d);
-                canvas.drawCircle(tipX, tipY, 10.5f * d, ringPaint);
+                ringPaint.setColor(dragLocked ? Color.rgb(245, 158, 11) : Color.rgb(16, 185, 129));
+                ringPaint.setStrokeWidth(2.8f * d);
+                canvas.drawCircle(tipX, tipY, 13.5f * d, ringPaint);
             }
 
             // 3. Laser pointer mode
@@ -642,12 +680,15 @@ public class TouchAirAccessibilityService extends AccessibilityService {
             canvas.drawPath(arrowPath, outerRimPaint);
 
             // Crisp mint-white contrast outline so dark green pops over pitch-black dark mode apps
-            lightRimPaint.setColor(dragLocked ? Color.rgb(254, 243, 199) : Color.rgb(236, 253, 245)); // #ECFDF5
+            int rimColor = pointerPressed
+                ? Color.rgb(110, 231, 183) // #6EE7B7 glowing mint while holding/dragging
+                : (dragLocked ? Color.rgb(254, 243, 199) : Color.rgb(236, 253, 245));
+            lightRimPaint.setColor(rimColor);
             lightRimPaint.setStrokeWidth(2.2f * d);
             canvas.drawPath(arrowPath, lightRimPaint);
 
             // Primary DARK GREEN cursor fill (#065F46 - rich dark emerald green)
-            fillPaint.setColor(dragLocked ? Color.rgb(4, 120, 87) : Color.rgb(6, 95, 70));
+            fillPaint.setColor((pointerPressed || dragLocked) ? Color.rgb(4, 120, 87) : Color.rgb(6, 95, 70));
             canvas.drawPath(arrowPath, fillPaint);
 
             // Subtle faceted inner highlight for razor-sharp pointer depth
@@ -696,6 +737,8 @@ public class TouchAirAccessibilityService extends AccessibilityService {
 
     @Override
     public void onDestroy() {
+        pointerPressed = false;
+        mainHandler.removeCallbacks(stalePointerReleaseRunnable);
         mainHandler.post(this::detachCursorOverlay);
         if (instance == this) {
             instance = null;
@@ -748,6 +791,11 @@ public class TouchAirAccessibilityService extends AccessibilityService {
                     }
                     svc.showCursorOnMain(true);
                 } else {
+                    // Safely release any active pinch hold if controller disconnects
+                    if (pointerPressed) {
+                        pointerPressed = false;
+                        mainHandler.removeCallbacks(svc.stalePointerReleaseRunnable);
+                    }
                     svc.scheduleIdleHide();
                 }
             });
@@ -861,7 +909,7 @@ public class TouchAirAccessibilityService extends AccessibilityService {
 
     private void scheduleIdleHide() {
         mainHandler.removeCallbacks(hideCursorRunnable);
-        if (!peerConnected && !dragLocked) {
+        if (!peerConnected && !dragLocked && !pointerPressed) {
             mainHandler.postDelayed(hideCursorRunnable, CURSOR_IDLE_HIDE_MS);
         }
     }
@@ -938,10 +986,14 @@ public class TouchAirAccessibilityService extends AccessibilityService {
      * spamming WindowManager.updateViewLayout() IPC calls.
      */
     private void notifyCursorMovedFast() {
+        if (pointerPressed) {
+            mainHandler.removeCallbacks(stalePointerReleaseRunnable);
+            mainHandler.postDelayed(stalePointerReleaseRunnable, POINTER_STALE_RELEASE_MS);
+        }
         FullScreenCursorView view = cursorView;
         if (overlayAttached && view != null && view.getVisibility() == View.VISIBLE) {
             view.postInvalidate();
-            if (!peerConnected && !dragLocked) {
+            if (!peerConnected && !dragLocked && !pointerPressed) {
                 mainHandler.removeCallbacks(hideCursorRunnable);
                 mainHandler.postDelayed(hideCursorRunnable, CURSOR_IDLE_HIDE_MS);
             }
@@ -950,9 +1002,20 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         }
     }
 
+    private static void enqueueDragPointIfPressed(float normX, float normY) {
+        if (!pointerPressed) return;
+        synchronized (dragPathLock) {
+            if (pendingDragPoints.size() >= 48) {
+                pendingDragPoints.remove(0);
+            }
+            pendingDragPoints.add(new float[]{normX, normY});
+        }
+    }
+
     public static void updateCursor(float normX, float normY) {
         cursorX = Math.max(0.005f, Math.min(0.995f, normX));
         cursorY = Math.max(0.005f, Math.min(0.995f, normY));
+        enqueueDragPointIfPressed(cursorX, cursorY);
         final TouchAirAccessibilityService svc = instance;
         if (svc != null) {
             svc.notifyCursorMovedFast();
@@ -962,9 +1025,171 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     public static void moveCursorDelta(double dx, double dy) {
         cursorX = (float) Math.max(0.005, Math.min(0.995, cursorX + dx / 520.0));
         cursorY = (float) Math.max(0.005, Math.min(0.995, cursorY + dy / 360.0));
+        enqueueDragPointIfPressed(cursorX, cursorY);
         final TouchAirAccessibilityService svc = instance;
         if (svc != null) {
             svc.notifyCursorMovedFast();
+        }
+    }
+
+    /**
+     * Begins a real, continuously held finger press at the exact dark-green cursor tip.
+     * While held, moving the cursor draws smooth curves (Samsung Notes) or rotates/drags objects in real time.
+     */
+    public static void pointerDown(float normX, float normY) {
+        if (normX >= 0f && normX <= 1f && normY >= 0f && normY <= 1f) {
+            cursorX = Math.max(0.005f, Math.min(0.995f, normX));
+            cursorY = Math.max(0.005f, Math.min(0.995f, normY));
+        }
+        synchronized (dragPathLock) {
+            pendingDragPoints.clear();
+        }
+        pointerPressed = true;
+        pressStartX = cursorX;
+        pressStartY = cursorY;
+
+        final TouchAirAccessibilityService svc = instance;
+        if (svc != null) {
+            mainHandler.post(() -> svc.startContinuousTouchOnMain());
+        }
+    }
+
+    /**
+     * Releases the held finger press cleanly at the current cursor tip.
+     */
+    public static void pointerUp(float normX, float normY) {
+        if (normX >= 0f && normX <= 1f && normY >= 0f && normY <= 1f) {
+            cursorX = Math.max(0.005f, Math.min(0.995f, normX));
+            cursorY = Math.max(0.005f, Math.min(0.995f, normY));
+            enqueueDragPointIfPressed(cursorX, cursorY);
+        }
+        if (!pointerPressed) return;
+        pointerPressed = false;
+
+        final TouchAirAccessibilityService svc = instance;
+        if (svc != null) {
+            mainHandler.post(() -> svc.finishContinuousTouchOnMain());
+        }
+    }
+
+    private void startContinuousTouchOnMain() {
+        mainHandler.removeCallbacks(stalePointerReleaseRunnable);
+        mainHandler.postDelayed(stalePointerReleaseRunnable, POINTER_STALE_RELEASE_MS);
+        showCursorOnMain(true);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (touchPumpRunning && activeTouchStroke != null) {
+                return;
+            }
+            float[] pt = resolveCursorScreenPx(cursorX, cursorY);
+            activeTouchPxX = pt[0];
+            activeTouchPxY = pt[1];
+
+            Path downPath = new Path();
+            downPath.moveTo(activeTouchPxX, activeTouchPxY);
+            try {
+                activeTouchStroke = new GestureDescription.StrokeDescription(downPath, 0, DRAG_SEGMENT_MS, true);
+                touchPumpRunning = true;
+                GestureDescription.Builder builder = new GestureDescription.Builder();
+                builder.addStroke(activeTouchStroke);
+                boolean dispatched = dispatchGesture(builder.build(), continuousTouchCallback, null);
+                if (!dispatched) {
+                    activeTouchStroke = null;
+                    touchPumpRunning = false;
+                }
+            } catch (Exception ignored) {
+                activeTouchStroke = null;
+                touchPumpRunning = false;
+            }
+        }
+    }
+
+    private void pumpNextTouchSegment() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activeTouchStroke == null) {
+            touchPumpRunning = false;
+            activeTouchStroke = null;
+            return;
+        }
+
+        List<float[]> batch;
+        synchronized (dragPathLock) {
+            if (pendingDragPoints.isEmpty()) {
+                batch = null;
+            } else {
+                batch = new ArrayList<>(pendingDragPoints);
+                pendingDragPoints.clear();
+            }
+        }
+
+        Path segPath = new Path();
+        segPath.moveTo(activeTouchPxX, activeTouchPxY);
+
+        if (batch != null) {
+            for (int i = 0; i < batch.size(); i++) {
+                float[] normPt = batch.get(i);
+                float[] pxPt = resolveCursorScreenPx(normPt[0], normPt[1]);
+                float dist = (float) Math.hypot(pxPt[0] - activeTouchPxX, pxPt[1] - activeTouchPxY);
+                if (dist >= 0.5f) {
+                    segPath.lineTo(pxPt[0], pxPt[1]);
+                    activeTouchPxX = pxPt[0];
+                    activeTouchPxY = pxPt[1];
+                }
+            }
+        }
+
+        float[] target = resolveCursorScreenPx(cursorX, cursorY);
+        float finalDist = (float) Math.hypot(target[0] - activeTouchPxX, target[1] - activeTouchPxY);
+        if (finalDist >= 0.5f) {
+            segPath.lineTo(target[0], target[1]);
+            activeTouchPxX = target[0];
+            activeTouchPxY = target[1];
+        }
+
+        boolean keepHolding = pointerPressed;
+        try {
+            if (keepHolding) {
+                activeTouchStroke = activeTouchStroke.continueStroke(segPath, 0, DRAG_SEGMENT_MS, true);
+                GestureDescription.Builder builder = new GestureDescription.Builder();
+                builder.addStroke(activeTouchStroke);
+                boolean ok = dispatchGesture(builder.build(), continuousTouchCallback, null);
+                if (!ok) {
+                    activeTouchStroke = null;
+                    touchPumpRunning = false;
+                }
+            } else {
+                GestureDescription.StrokeDescription releaseStroke =
+                    activeTouchStroke.continueStroke(segPath, 0, 16L, false);
+                activeTouchStroke = null;
+                touchPumpRunning = false;
+                GestureDescription.Builder builder = new GestureDescription.Builder();
+                builder.addStroke(releaseStroke);
+                dispatchGesture(builder.build(), null, null);
+                if (cursorView != null) {
+                    cursorView.postInvalidateOnAnimation();
+                }
+                scheduleIdleHide();
+            }
+        } catch (Exception ignored) {
+            activeTouchStroke = null;
+            touchPumpRunning = false;
+        }
+    }
+
+    private void finishContinuousTouchOnMain() {
+        mainHandler.removeCallbacks(stalePointerReleaseRunnable);
+        if (cursorView != null) {
+            cursorView.postInvalidateOnAnimation();
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // If the 36ms gesture pump is running, its onCompleted will immediately dispatch willContinue=false (ACTION_UP).
+            if (!touchPumpRunning) {
+                activeTouchStroke = null;
+                scheduleIdleHide();
+            }
+        } else {
+            // Android 7.0-7.1 fallback (no continueStroke API): perform swipe if moved, else crisp tap
+            performSwipe(pressStartX, pressStartY, cursorX, cursorY, 240);
+            scheduleIdleHide();
         }
     }
 
@@ -1094,17 +1319,17 @@ public class TouchAirAccessibilityService extends AccessibilityService {
                         dragLocked = true;
                         dragStartX = cursorX;
                         dragStartY = cursorY;
-                        svc.showCursorOnMain(true);
+                        pointerDown(-1f, -1f);
                     } else {
                         dragLocked = false;
-                        svc.performSwipe(dragStartX, dragStartY, cursorX, cursorY, 340);
+                        pointerUp(-1f, -1f);
                         svc.showCursorOnMain(true);
                     }
                     break;
                 case "left_click":
                     if (dragLocked) {
                         dragLocked = false;
-                        svc.performSwipe(dragStartX, dragStartY, cursorX, cursorY, 340);
+                        pointerUp(-1f, -1f);
                         svc.showCursorOnMain(true);
                     } else {
                         svc.showCursorOnMain(true);
@@ -1142,6 +1367,11 @@ public class TouchAirAccessibilityService extends AccessibilityService {
                 case "slide_prev":
                 case "prev_tab":
                     svc.performSwipe(0.18f, 0.5f, 0.82f, 0.5f, 200);
+                    break;
+                case "custom_shortcut":
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        svc.performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS);
+                    }
                     break;
                 default:
                     break;
@@ -1626,6 +1856,18 @@ public class TouchAirLanTransport {
                     TouchAirAccessibilityService.updateCursor(
                         (float) msg.optDouble("x", 0.5),
                         (float) msg.optDouble("y", 0.5)
+                    );
+                    break;
+                case "pointer:down":
+                    TouchAirAccessibilityService.pointerDown(
+                        msg.has("x") ? (float) msg.optDouble("x", -1) : -1f,
+                        msg.has("y") ? (float) msg.optDouble("y", -1) : -1f
+                    );
+                    break;
+                case "pointer:up":
+                    TouchAirAccessibilityService.pointerUp(
+                        msg.has("x") ? (float) msg.optDouble("x", -1) : -1f,
+                        msg.has("y") ? (float) msg.optDouble("y", -1) : -1f
                     );
                     break;
                 case "cursor:scroll":
@@ -2512,6 +2754,16 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void onCursorMove(double x, double y) {
             TouchAirAccessibilityService.updateCursor((float) x, (float) y);
+        }
+
+        @JavascriptInterface
+        public void onPointerDown(double x, double y) {
+            TouchAirAccessibilityService.pointerDown((float) x, (float) y);
+        }
+
+        @JavascriptInterface
+        public void onPointerUp(double x, double y) {
+            TouchAirAccessibilityService.pointerUp((float) x, (float) y);
         }
 
         @JavascriptInterface
