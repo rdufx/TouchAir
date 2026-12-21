@@ -44,7 +44,7 @@ interface TabletWorkspaceProps {
 
 const SLIDES = [
   {
-    title: '01. TouchAir Çoklu Parmak Kontrolü',
+    title: '01. AsafAir Çoklu Parmak Kontrolü',
     body: 'Telefonunuzun ekranını düşük gecikmeli kapasitif bir dokunmatik yüzeye çevirin. 1–4 parmak hareketleri ile tabletinizi uzaktan yönetin.',
     meta: 'Slayt 1 / 4 · İmleç ve Kaydırma Hazır',
   },

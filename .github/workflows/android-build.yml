@@ -7,7 +7,7 @@ on:
 
 jobs:
   build-android:
-    name: TouchAir Android APK
+    name: AsafAir Android APK
     runs-on: ubuntu-latest
 
     steps:
@@ -101,9 +101,13 @@ jobs:
           node scripts/configure-android.mjs
 
           test -f android/app/src/main/AndroidManifest.xml
-          test -f android/app/src/main/java/com/touchair/pad/MainActivity.java
-          test -f android/app/src/main/java/com/touchair/pad/TouchAirAccessibilityService.java
+          test -f android/app/src/main/java/com/asafair/pad/MainActivity.java
+          test -f android/app/src/main/java/com/asafair/pad/TouchAirAccessibilityService.java
+          test -f android/app/src/main/java/com/asafair/pad/TouchAirLanTransport.java
+          test -f android/app/src/main/java/com/asafair/pad/AsafAirBackgroundService.java
           test -f android/app/src/main/res/xml/touchair_accessibility_service.xml
+          test -f android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          test -f android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png
           echo "Capacitor Android project configured successfully."
 
       - name: Build and verify Debug APK
@@ -119,20 +123,20 @@ jobs:
           test -f "${SRC_APK}"
 
           mkdir -p release
-          cp "${SRC_APK}" release/TouchAir-debug.apk
+          cp "${SRC_APK}" release/AsafAir-debug.apk
 
           APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
           if [[ -x "${APKSIGNER}" ]]; then
-            "${APKSIGNER}" verify --print-certs release/TouchAir-debug.apk
+            "${APKSIGNER}" verify --print-certs release/AsafAir-debug.apk
             echo "APK signature verified successfully."
           fi
 
-          ls -lh release/TouchAir-debug.apk
+          ls -lh release/AsafAir-debug.apk
 
-      - name: Upload TouchAir Debug APK
+      - name: Upload AsafAir Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: TouchAir-debug-apk
-          path: release/TouchAir-debug.apk
+          name: AsafAir-debug-apk
+          path: release/AsafAir-debug.apk
           if-no-files-found: error
           retention-days: 30

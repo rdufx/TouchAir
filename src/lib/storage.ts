@@ -9,6 +9,26 @@ import {
 
 const SETTINGS_STORAGE_KEY = 'touchair_settings_v1';
 const ROOM_STORAGE_KEY = 'touchair_last_room_v1';
+const LAN_HOST_STORAGE_KEY = 'touchair_lan_host_v1';
+const TAILSCALE_TARGETS_STORAGE_KEY = 'asafair_tailscale_targets_v1';
+
+export interface LanDiscoveredHost {
+  ip: string;
+  port: number;
+  roomCode: string;
+  name: string;
+  networkType?: 'tailscale' | 'lan';
+  tailscaleIp?: string;
+  wifiIp?: string;
+  hostname?: string;
+}
+
+export interface AndroidNetworkInfo {
+  tailscaleIp: string;
+  wifiIp: string;
+  primaryIp: string;
+  port: number;
+}
 
 interface TouchAirAndroidBridge {
   onAction?: (json: string) => void;
@@ -16,6 +36,19 @@ interface TouchAirAndroidBridge {
   isAccessibilityEnabled?: () => boolean;
   openAccessibilitySettings?: () => void;
   openAppDetailsSettings?: () => void;
+  getLocalIp?: () => string;
+  getNetworkInfo?: () => string;
+  getLanPort?: () => number;
+  startLanServer?: (roomCode: string, deviceName: string) => string;
+  stopLanServer?: () => void;
+  connectLanClient?: (hostIp: string, port: number, roomCode: string, role: string, deviceName: string) => void;
+  disconnectLanClient?: () => void;
+  sendLanMessage?: (json: string) => void;
+  discoverLanHosts?: (extraTargetsCsv?: string) => void;
+  startBackgroundService?: (withCamera: boolean) => void;
+  stopBackgroundService?: () => void;
+  isBackgroundServiceRunning?: () => boolean;
+  setBackgroundKeepAlive?: (enabled: boolean) => void;
 }
 
 function getAndroidBridge(): TouchAirAndroidBridge | null {
@@ -24,8 +57,259 @@ function getAndroidBridge(): TouchAirAndroidBridge | null {
   return bridge ?? null;
 }
 
+export function isTailscaleIpAddress(ip: string): boolean {
+  const parts = ip.trim().split('.');
+  if (parts.length !== 4) return false;
+  const first = Number(parts[0]);
+  const second = Number(parts[1]);
+  return Number.isInteger(first) && Number.isInteger(second) && first === 100 && second >= 64 && second <= 127;
+}
+
 export function isAndroidNativeBridgeAvailable(): boolean {
   return getAndroidBridge() !== null;
+}
+
+export function isAndroidLanBridgeAvailable(): boolean {
+  const bridge = getAndroidBridge();
+  return Boolean(
+    bridge &&
+      typeof bridge.startLanServer === 'function' &&
+      typeof bridge.connectLanClient === 'function' &&
+      typeof bridge.sendLanMessage === 'function'
+  );
+}
+
+export function getAndroidLocalIp(): string {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.getLocalIp === 'function') {
+      return String(bridge.getLocalIp() ?? '').trim();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+export function getAndroidLanPort(): number {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.getLanPort === 'function') {
+      const p = Number(bridge.getLanPort());
+      if (Number.isFinite(p) && p > 0) return p;
+    }
+  } catch {
+    // ignore
+  }
+  return 8765;
+}
+
+export function getAndroidNetworkInfo(): AndroidNetworkInfo {
+  const fallbackPort = getAndroidLanPort();
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.getNetworkInfo === 'function') {
+      const raw = bridge.getNetworkInfo();
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<AndroidNetworkInfo>;
+        return {
+          tailscaleIp: String(parsed.tailscaleIp ?? '').trim(),
+          wifiIp: String(parsed.wifiIp ?? '').trim(),
+          primaryIp: String(parsed.primaryIp ?? '').trim(),
+          port: Number.isFinite(Number(parsed.port)) && Number(parsed.port) > 0 ? Number(parsed.port) : fallbackPort,
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  const ip = getAndroidLocalIp();
+  return {
+    tailscaleIp: isTailscaleIpAddress(ip) ? ip : '',
+    wifiIp: isTailscaleIpAddress(ip) ? '' : ip,
+    primaryIp: ip,
+    port: fallbackPort,
+  };
+}
+
+export function startAndroidLanServer(roomCode: string, deviceName: string): string {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.startLanServer === 'function') {
+      return String(bridge.startLanServer(roomCode, deviceName) ?? '').trim();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+export function stopAndroidLanServer(): void {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.stopLanServer === 'function') {
+      bridge.stopLanServer();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function connectAndroidLanClient(
+  hostIp: string,
+  port: number,
+  roomCode: string,
+  role: string,
+  deviceName: string
+): void {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.connectLanClient === 'function') {
+      bridge.connectLanClient(hostIp, port, roomCode, role, deviceName);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function disconnectAndroidLanClient(): void {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.disconnectLanClient === 'function') {
+      bridge.disconnectLanClient();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function sendAndroidLanMessage(json: string): void {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.sendLanMessage === 'function') {
+      bridge.sendLanMessage(json);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function triggerAndroidLanDiscovery(extraTargets: string[] = []): void {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.discoverLanHosts === 'function') {
+      const csv = extraTargets
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .join(',');
+      bridge.discoverLanHosts(csv);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function startAndroidBackgroundService(withCamera: boolean): void {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.startBackgroundService === 'function') {
+      bridge.startBackgroundService(withCamera);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function stopAndroidBackgroundService(): void {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.stopBackgroundService === 'function') {
+      bridge.stopBackgroundService();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function isAndroidBackgroundServiceRunning(): boolean {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.isBackgroundServiceRunning === 'function') {
+      return Boolean(bridge.isBackgroundServiceRunning());
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export function decodeBase64Utf8(b64: string): string {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
+export function loadSavedLanHost(): string {
+  try {
+    return (localStorage.getItem(LAN_HOST_STORAGE_KEY) ?? '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function saveLanHost(ip: string): void {
+  try {
+    const clean = ip.trim();
+    if (clean) {
+      localStorage.setItem(LAN_HOST_STORAGE_KEY, clean);
+    } else {
+      localStorage.removeItem(LAN_HOST_STORAGE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function loadSavedTailscaleTargets(): string[] {
+  try {
+    const raw = localStorage.getItem(TAILSCALE_TARGETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((item) => String(item ?? '').trim())
+      .filter((item, idx, arr) => Boolean(item) && arr.indexOf(item) === idx)
+      .slice(0, 12);
+  } catch {
+    return [];
+  }
+}
+
+export function saveTailscaleTarget(target: string): string[] {
+  const clean = target.trim();
+  const current = loadSavedTailscaleTargets();
+  if (!clean) return current;
+  const next = [clean, ...current.filter((item) => item.toLowerCase() !== clean.toLowerCase())].slice(0, 12);
+  try {
+    localStorage.setItem(TAILSCALE_TARGETS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+export function removeTailscaleTarget(target: string): string[] {
+  const clean = target.trim().toLowerCase();
+  const next = loadSavedTailscaleTargets().filter((item) => item.toLowerCase() !== clean);
+  try {
+    localStorage.setItem(TAILSCALE_TARGETS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
 }
 
 export function isAndroidAccessibilityEnabled(): boolean {
@@ -168,7 +452,7 @@ export function dispatchNativeCursorBridge(x: number, y: number): void {
 
 /**
  * Dispatches structured events so the Android Capacitor native AccessibilityService
- * can execute TouchAir actions system-wide on the controlled tablet.
+ * can execute AsafAir actions system-wide on the controlled tablet.
  */
 export function dispatchNativeActionBridge(payload: {
   action: ActionId;

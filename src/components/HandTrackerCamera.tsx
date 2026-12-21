@@ -12,6 +12,7 @@ import {
   SwitchCamera,
 } from 'lucide-react';
 import { AirSwipeTracker, classifyHandLandmarks, HAND_CONNECTIONS } from '../lib/handGestures';
+import { startAndroidBackgroundService } from '../lib/storage';
 import {
   getActionDefinition,
   HAND_GESTURES,
@@ -130,6 +131,7 @@ export function HandTrackerCamera({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
+  const bgTimerRef = useRef<number | null>(null);
   const swipeTrackerRef = useRef(new AirSwipeTracker());
 
   const holdStateRef = useRef<{
@@ -192,6 +194,10 @@ export function HandTrackerCamera({
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
+    }
+    if (bgTimerRef.current !== null) {
+      window.clearTimeout(bgTimerRef.current);
+      bgTimerRef.current = null;
     }
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) {
@@ -260,6 +266,8 @@ export function HandTrackerCamera({
         if (cancelled) return;
 
         setLoadState('ready');
+        // Keep Android camera + Tailscale/LAN alive when app moves to background
+        startAndroidBackgroundService(true);
 
         let lastVideoTime = -1;
         let lastInferenceTs = 0;
@@ -267,17 +275,34 @@ export function HandTrackerCamera({
         const canvas = canvasRef.current;
         const ctx = canvas ? canvas.getContext('2d', { alpha: true, desynchronized: true }) : null;
 
+        const scheduleNext = () => {
+          if (cancelled) return;
+          if (document.hidden) {
+            if (rafRef.current !== null) {
+              cancelAnimationFrame(rafRef.current);
+              rafRef.current = null;
+            }
+            bgTimerRef.current = window.setTimeout(renderFrame, minFrameIntervalMs);
+          } else {
+            if (bgTimerRef.current !== null) {
+              window.clearTimeout(bgTimerRef.current);
+              bgTimerRef.current = null;
+            }
+            rafRef.current = requestAnimationFrame(renderFrame);
+          }
+        };
+
         const renderFrame = () => {
           if (cancelled) return;
           const v = videoRef.current;
           if (!v || !canvas || !ctx || v.readyState < 2) {
-            rafRef.current = requestAnimationFrame(renderFrame);
+            scheduleNext();
             return;
           }
 
           const now = performance.now();
           if (now - lastInferenceTs < minFrameIntervalMs || v.currentTime === lastVideoTime) {
-            rafRef.current = requestAnimationFrame(renderFrame);
+            scheduleNext();
             return;
           }
 
@@ -285,15 +310,16 @@ export function HandTrackerCamera({
           lastVideoTime = v.currentTime;
 
           const cfg = settingsRef.current;
+          const shouldDrawSkeleton = cfg.showSkeleton && !document.hidden;
 
-          if (cfg.showSkeleton && (canvas.width !== v.videoWidth || canvas.height !== v.videoHeight)) {
+          if (shouldDrawSkeleton && (canvas.width !== v.videoWidth || canvas.height !== v.videoHeight)) {
             canvas.width = v.videoWidth || preset.width;
             canvas.height = v.videoHeight || preset.height;
           }
 
           const result = landmarker.detectForVideo(v, now);
 
-          if (cfg.showSkeleton) {
+          if (shouldDrawSkeleton) {
             ctx.clearRect(0, 0, canvas.width, canvas.height);
           }
 
@@ -301,8 +327,8 @@ export function HandTrackerCamera({
             const lm = result.landmarks[0];
             const classified = classifyHandLandmarks(lm);
 
-            // Batched skeleton rendering (3 total draw calls instead of 42)
-            if (cfg.showSkeleton) {
+            // Batched skeleton rendering (skipped while in background to save battery)
+            if (shouldDrawSkeleton) {
               const w = canvas.width;
               const h = canvas.height;
               ctx.save();
@@ -426,10 +452,19 @@ export function HandTrackerCamera({
             syncUiIfChanged(false, null, 0);
           }
 
-          rafRef.current = requestAnimationFrame(renderFrame);
+          scheduleNext();
         };
 
-        rafRef.current = requestAnimationFrame(renderFrame);
+        const handleVisibilityChange = () => {
+          if (cancelled) return;
+          scheduleNext();
+        };
+
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+        scheduleNext();
+        return () => {
+          document.removeEventListener('visibilitychange', handleVisibilityChange);
+        };
       } catch (err) {
         if (cancelled) return;
         setLoadState('error');
@@ -441,12 +476,21 @@ export function HandTrackerCamera({
               : 'Kamera veya el takibi modeli başlatılamadı. İnternet bağlantısını veya kamera iznini kontrol edin.';
         setErrorMessage(msg);
       }
+      return undefined;
     };
 
-    startTracking();
+    let cleanupVisibility: (() => void) | undefined;
+    startTracking().then((cleanup) => {
+      if (cancelled) {
+        cleanup?.();
+      } else {
+        cleanupVisibility = cleanup;
+      }
+    });
 
     return () => {
       cancelled = true;
+      cleanupVisibility?.();
       stopCamera();
     };
   }, [

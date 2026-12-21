@@ -19,9 +19,11 @@ import {
   generateRoomCode,
   isAndroidAccessibilityEnabled,
   isAndroidNativeBridgeAvailable,
+  loadSavedLanHost,
   loadSavedRoomCode,
   loadSettings,
   openAndroidAccessibilitySettings,
+  saveLanHost,
   saveRoomCode,
   saveSettings,
 } from './lib/storage';
@@ -36,14 +38,16 @@ import type {
   NavigationTab,
 } from './types/control';
 
-function getInitialUrlParams(): { room?: string; role?: DeviceRole } {
+function getInitialUrlParams(): { room?: string; role?: DeviceRole; lanIp?: string } {
   if (typeof window === 'undefined') return {};
   const params = new URLSearchParams(window.location.search);
   const rawRoom = params.get('room')?.toUpperCase().replace(/[^A-Z0-9]/g, '');
   const rawRole = params.get('role');
+  const rawLanIp = params.get('lanIp')?.trim();
   return {
     room: rawRoom && rawRoom.length === 6 ? rawRoom : undefined,
     role: rawRole === 'tablet' || rawRole === 'phone' ? rawRole : undefined,
+    lanIp: rawLanIp || undefined,
   };
 }
 
@@ -63,6 +67,14 @@ export default function App() {
     }
     return loadSavedRoomCode();
   });
+  const [lanHost, setLanHost] = useState<string>(() => {
+    if (initialParams.lanIp) {
+      saveLanHost(initialParams.lanIp);
+      return initialParams.lanIp;
+    }
+    return loadSavedLanHost();
+  });
+  const [lanMatchRoomCode, setLanMatchRoomCode] = useState<boolean>(() => Boolean(initialParams.room));
   const [pairingOpen, setPairingOpen] = useState(false);
 
   const [cursor, setCursor] = useState<CursorState>({
@@ -164,11 +176,19 @@ export default function App() {
 
   const deviceName = role === 'tablet' ? 'Tablet (Alıcı)' : 'Telefon (Kontrolcü)';
 
+  const handleRoomCodeSynced = useCallback((syncedCode: string) => {
+    setRoomCode(syncedCode);
+    saveRoomCode(syncedCode);
+  }, []);
+
   const socket = usePairingSocket({
     roomCode,
     role,
     deviceName,
     customServerUrl: settings.customServerUrl,
+    lanHost,
+    lanMatchRoomCode,
+    onRoomCodeSynced: handleRoomCodeSynced,
     onCursorDelta: (dx, dy) => applyCursorDeltaLocally(dx, dy),
     onCursorAbsolute: (x, y) => applyCursorAbsoluteLocally(x, y),
     onCursorScroll: (dx, dy) => applyScrollLocally(dx, dy),
@@ -290,12 +310,35 @@ export default function App() {
   const handleJoinRoom = useCallback((code: string) => {
     setRoomCode(code);
     saveRoomCode(code);
+    setLanMatchRoomCode(true);
   }, []);
 
   const handleRegenerateRoom = useCallback(() => {
     const nextCode = generateRoomCode();
     setRoomCode(nextCode);
     saveRoomCode(nextCode);
+  }, []);
+
+  const handleConnectLanHost = useCallback((ip: string, targetRoomCode?: string) => {
+    const cleanIp = ip.trim();
+    setLanHost(cleanIp);
+    saveLanHost(cleanIp);
+    if (cleanIp) {
+      socket.addTailscaleTarget(cleanIp);
+    }
+    if (targetRoomCode && /^[A-Z0-9]{6}$/.test(targetRoomCode)) {
+      setRoomCode(targetRoomCode);
+      saveRoomCode(targetRoomCode);
+      setLanMatchRoomCode(true);
+    } else {
+      setLanMatchRoomCode(false);
+    }
+  }, [socket]);
+
+  const handleDisconnectLanHost = useCallback(() => {
+    setLanHost('');
+    saveLanHost('');
+    setLanMatchRoomCode(false);
   }, []);
 
   const navItems: Array<{ id: NavigationTab; label: string; shortLabel: string; icon: typeof Hand }> = [
@@ -315,9 +358,17 @@ export default function App() {
         <button
           type="button"
           onClick={() => setActiveTab(role === 'tablet' ? 'tablet' : 'touchpad')}
-          className="text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer"
+          className="flex items-center gap-2 text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer"
         >
-          TouchAir
+          <img
+            src="/asafair-icon.png"
+            alt="AsafAir"
+            referrerPolicy="no-referrer"
+            className="w-7 h-7 rounded-lg object-cover shrink-0 border border-emerald-500/30"
+          />
+          <span>
+            Asaf<span className="text-emerald-600 dark:text-emerald-400">Air</span>
+          </span>
         </button>
 
         {/* Zone 2: Clean single-line text nav links (desktop/tablet) */}
@@ -331,7 +382,7 @@ export default function App() {
                 onClick={() => setActiveTab(item.id)}
                 className={`py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 ${
                   active
-                    ? 'text-slate-950 dark:text-white border-blue-600 dark:border-blue-500'
+                    ? 'text-slate-950 dark:text-white border-emerald-600 dark:border-emerald-500'
                     : 'text-slate-500 dark:text-slate-400 border-transparent hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
@@ -345,7 +396,7 @@ export default function App() {
         <button
           type="button"
           onClick={() => setPairingOpen(true)}
-          className="min-h-[38px] px-4 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+          className="min-h-[38px] px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer"
         >
           {peerConnected ? `Eşli · ${roomCode}` : 'Cihaz Bağla'}
         </button>
@@ -358,14 +409,32 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-2">
             <span>{role === 'tablet' ? 'Tablet (Alıcı) Modu' : 'Telefon (Kontrolcü) Modu'}</span>
             <span aria-hidden="true">·</span>
-            <span className="font-mono tabular-nums">Oda {roomCode}</span>
+            {socket.transportMode === 'lan_host' && socket.networkInfo.tailscaleIp ? (
+              <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                Tailscale {socket.networkInfo.tailscaleIp}:{socket.lanPort}
+              </span>
+            ) : socket.transportMode === 'lan_host' && socket.networkInfo.wifiIp ? (
+              <span className="font-mono tabular-nums">
+                LAN {socket.networkInfo.wifiIp}:{socket.lanPort}
+              </span>
+            ) : (
+              <span className="font-mono tabular-nums">Oda {roomCode}</span>
+            )}
             <span aria-hidden="true">·</span>
             <span>
               {peerConnected
                 ? `${socket.otherPeers.length} eşli cihaz bağlı`
-                : socket.status === 'connected'
-                  ? 'Eşleşme bekleniyor'
-                  : 'Sunucuya bağlanıyor'}
+                : socket.transportMode === 'lan_host'
+                  ? 'Tailscale / LAN bekleniyor'
+                  : socket.transportMode === 'lan_client'
+                    ? lanHost
+                      ? socket.status === 'connecting'
+                        ? `Bağlanıyor (${lanHost})`
+                        : `Bekleniyor (${lanHost})`
+                      : 'Tailscale / Wi-Fi tableti seçilmedi'
+                    : socket.status === 'connected'
+                      ? 'Eşleşme bekleniyor'
+                      : 'Sunucuya bağlanıyor'}
             </span>
           </div>
 
@@ -545,12 +614,24 @@ export default function App() {
         roomCode={roomCode}
         role={role}
         status={socket.status}
+        transportMode={socket.transportMode}
+        networkInfo={socket.networkInfo}
+        lanPort={socket.lanPort}
+        lanHost={lanHost}
+        discoveredHosts={socket.discoveredHosts}
+        isDiscovering={socket.isDiscovering}
+        savedTailscaleTargets={socket.savedTailscaleTargets}
         peers={socket.peers}
         latencyMs={socket.latencyMs}
         errorMsg={socket.errorMsg}
         onChangeRole={handleChangeRole}
         onJoinRoomCode={handleJoinRoom}
         onRegenerateRoom={handleRegenerateRoom}
+        onDiscoverLan={socket.discoverLanHosts}
+        onRefreshLocalIp={socket.refreshLocalLanIp}
+        onConnectLanHost={handleConnectLanHost}
+        onDisconnectLanHost={handleDisconnectLanHost}
+        onRemoveTailscaleTarget={socket.deleteTailscaleTarget}
       />
     </div>
   );

@@ -262,7 +262,7 @@ export function SettingsView({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'touchair-profil.json';
+    a.download = 'asafair-profil.json';
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -287,7 +287,7 @@ export function SettingsView({
           tabletHandMappings: { ...DEFAULT_SETTINGS.tabletHandMappings, ...(parsed.tabletHandMappings ?? {}) },
         });
       } catch {
-        setImportError('Profil dosyası okunamadı. Geçerli bir TouchAir JSON dosyası seçin.');
+        setImportError('Profil dosyası okunamadı. Geçerli bir AsafAir JSON dosyası seçin.');
       }
     };
     reader.readAsText(file);
@@ -594,26 +594,28 @@ export function SettingsView({
           <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] p-5 space-y-4">
             <div>
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Sunucu ve Özel Kısayol Ayarları
+                Ağ Bağlantısı ve Özel Kısayol Ayarları
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Android APK içinden eşleştirme sunucusuna bağlanmak için kendi sunucu adresinizi tanımlayın.
+                Android APK varsayılan olarak yerleşik Tailscale (100.x.x.x / MagicDNS) ve yerel Wi-Fi (LAN)
+                sunucusuyla doğrudan bağlanır.
               </p>
             </div>
 
             <label className="block">
               <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                Özel WebSocket / Sunucu Adresi (Android APK için)
+                İsteğe Bağlı Harici WebSocket Sunucusu (Özel sunucu için)
               </span>
               <input
                 type="url"
                 value={settings.customServerUrl}
                 onChange={(e) => onChangeSettings({ ...settings, customServerUrl: e.target.value })}
-                placeholder="Örn: https://sunucunuz.run.app veya http://192.168.1.42:3000"
-                className="mt-1.5 w-full min-h-[42px] px-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#2A303C] text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                placeholder="Boş bırakın = Doğrudan Tailscale / Wi-Fi LAN"
+                className="mt-1.5 w-full min-h-[42px] px-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#2A303C] text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
               />
               <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                Boş bırakılırsa tarayıcının mevcut alan adı otomatik kullanılır.
+                Boş bırakıldığında Android APK içinde gömülü Tailscale & LAN (TCP 8765 / UDP 8766) otomatik
+                kullanılır.
               </span>
             </label>
 
@@ -718,23 +720,23 @@ export function SettingsView({
               </p>
               <div className="space-y-2 text-xs">
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
-                  <div className="font-semibold text-slate-900 dark:text-slate-100">1. Capacitor Yapılandırması</div>
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">1. Capacitor ve Özel Logo</div>
                   <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    capacitor.config.json · com.touchair.pad · webDir: dist
+                    capacitor.config.json · com.asafair.pad · AsafAir adaptif ikon
                   </div>
                 </div>
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
                   <div className="font-semibold text-slate-900 dark:text-slate-100">
-                    2. Native Kamera + Erişilebilirlik Köprüsü
+                    2. Tailscale / LAN + Arka Plan Kamera Servisi
                   </div>
                   <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    scripts/configure-android.mjs → CAMERA, BIND_ACCESSIBILITY_SERVICE
+                    AsafAirBackgroundService (camera|dataSync) + Erişilebilirlik Köprüsü
                   </div>
                 </div>
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
                   <div className="font-semibold text-slate-900 dark:text-slate-100">3. Tek Dosya GitHub Actions İş Akışı</div>
                   <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    .github/workflows/android-build.yml → Actions → TouchAir-debug-apk
+                    .github/workflows/android-build.yml → Actions → AsafAir-debug-apk
                   </div>
                 </div>
               </div>
