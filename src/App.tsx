@@ -7,6 +7,7 @@ import {
   Sun,
   Tablet,
 } from 'lucide-react';
+import { CameraTestSandbox } from './components/CameraTestSandbox';
 import { HandTrackerCamera } from './components/HandTrackerCamera';
 import { PairingModal } from './components/PairingModal';
 import { SettingsView, type SettingsSection } from './components/SettingsView';
@@ -382,18 +383,21 @@ export default function App() {
 
   const handleCursorDelta = useCallback(
     (dx: number, dy: number, source: InputSource) => {
-      applyCursorDeltaLocally(dx, dy, false);
-      socket.sendMessage({ type: 'cursor:delta', dx, dy, source });
+      const forwardNative = role === 'tablet';
+      applyCursorDeltaLocally(dx, dy, forwardNative);
+      if (role !== 'tablet') {
+        socket.sendMessage({ type: 'cursor:delta', dx, dy, source });
+      }
     },
-    [applyCursorDeltaLocally, socket]
+    [applyCursorDeltaLocally, role, socket]
   );
 
   const handleAirCursorMove = useCallback(
     (x: number, y: number, source: InputSource) => {
-      // Tablet's own camera hand tracking controls the real system cursor directly
-      const forwardNative = role === 'tablet' && source === 'tablet_camera';
+      // On Tablet role, camera hand tracking controls the real system cursor directly
+      const forwardNative = role === 'tablet';
       applyCursorAbsoluteLocally(x, y, forwardNative);
-      if (source === 'phone_camera') {
+      if (role !== 'tablet' && source === 'phone_camera') {
         socket.sendMessage({ type: 'cursor:absolute', x, y, source });
       }
     },
@@ -402,9 +406,9 @@ export default function App() {
 
   const handlePointerStateChange = useCallback(
     (state: 'down' | 'up', x: number | undefined, y: number | undefined, source: InputSource) => {
-      const forwardNative = role === 'tablet' && source === 'tablet_camera';
+      const forwardNative = role === 'tablet';
       applyPointerStateLocally(state, x, y, source, forwardNative);
-      if (source !== 'tablet_camera') {
+      if (role !== 'tablet' && source !== 'tablet_camera') {
         socket.sendMessage({
           type: state === 'down' ? 'pointer:down' : 'pointer:up',
           x,
@@ -418,20 +422,23 @@ export default function App() {
 
   const handleScroll = useCallback(
     (dx: number, dy: number) => {
-      applyScrollLocally(dx, dy, false);
-      socket.sendMessage({ type: 'cursor:scroll', dx, dy });
+      const forwardNative = role === 'tablet';
+      applyScrollLocally(dx, dy, forwardNative);
+      if (role !== 'tablet') {
+        socket.sendMessage({ type: 'cursor:scroll', dx, dy });
+      }
     },
-    [applyScrollLocally, socket]
+    [applyScrollLocally, role, socket]
   );
 
   const handleTriggerAction = useCallback(
     (action: ActionId, source: InputSource, gestureLabel: string) => {
       if (action === 'none') return;
       const customLabel = action === 'custom_shortcut' ? settings.customShortcutLabel : undefined;
-      // Local tablet camera executes natively on tablet; phone sends to tablet over Tailscale/LAN
-      const forwardNative = role === 'tablet' && source === 'tablet_camera';
+      // On Tablet role, local camera/touchpad actions execute natively on tablet; phone sends to tablet over Tailscale/LAN
+      const forwardNative = role === 'tablet';
       applyActionLocally(action, source, gestureLabel, customLabel, forwardNative);
-      if (source !== 'tablet_camera') {
+      if (role !== 'tablet' && source !== 'tablet_camera') {
         socket.sendMessage({
           type: 'action:trigger',
           action,
@@ -724,9 +731,9 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB 2: PHONE CAMERA HAND TRACKING (Full-width camera workspace) */}
+        {/* TAB 2: PHONE CAMERA HAND TRACKING + TEMPORARY VIRTUAL TABLET TEST SCREEN */}
         {activeTab === 'camera' && (
-          <div className="max-w-4xl mx-auto">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
             <HandTrackerCamera
               source="phone_camera"
               title="Telefon Kamerası — El Takibi"
@@ -740,6 +747,7 @@ export default function App() {
               onPointerStateChange={handlePointerStateChange}
               onOpenSettings={() => openSettingsSection('phone_camera')}
             />
+            <CameraTestSandbox cursor={cursor} lastActionTick={lastActionTick} />
           </div>
         )}
 

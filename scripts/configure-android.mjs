@@ -535,8 +535,11 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
     private static final long CURSOR_IDLE_HIDE_MS = 90000L;
     private static final long CLICK_PULSE_DURATION_MS = 340L;
-    private static final long POINTER_STALE_RELEASE_MS = 6000L;
-    private static final long DRAG_SEGMENT_MS = 20L;
+    private static final long POINTER_STALE_RELEASE_MS = 15000L;
+    private static final long INITIAL_DOWN_MS = 40L;
+    private static final long MOVE_SEGMENT_MS = 48L;
+    private static final long HOLD_SEGMENT_MS = 85L;
+    private static final long RELEASE_SEGMENT_MS = 24L;
 
     // Scroll delta accumulator so 60Hz touchpad scroll frames become smooth system swipes
     private static final Object scrollLock = new Object();
@@ -547,6 +550,7 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     // Multi-point curve buffer so fast Samsung Notes strokes & 3D rotations stay silky smooth
     private static final Object dragPathLock = new Object();
     private static final List<float[]> pendingDragPoints = new ArrayList<>();
+    private static volatile int desiredTouchGeneration = 0;
 
     private WindowManager overlayWindowManager;
     private FullScreenCursorView cursorView;
@@ -557,6 +561,9 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private float activeTouchPxX = 0f;
     private float activeTouchPxY = 0f;
     private boolean touchPumpRunning = false;
+    private boolean pendingRestartTouch = false;
+    private int activeTouchGeneration = 0;
+    private int consecutiveCancelCount = 0;
 
     private final Runnable hideCursorRunnable = () -> {
         if (!peerConnected && !dragLocked && !pointerPressed && cursorView != null) {
@@ -567,25 +574,35 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private final Runnable stalePointerReleaseRunnable = () -> {
         if (pointerPressed) {
             pointerPressed = false;
-            if (cursorView != null) {
-                cursorView.postInvalidateOnAnimation();
-            }
-            scheduleIdleHide();
+            dragLocked = false;
+            finishContinuousTouchOnMain();
         }
     };
 
     private final GestureResultCallback continuousTouchCallback = new GestureResultCallback() {
         @Override
         public void onCompleted(GestureDescription gestureDescription) {
-            mainHandler.post(() -> pumpNextTouchSegment());
+            // Dispatched directly on mainHandler (zero extra post lag between continued strokes)
+            consecutiveCancelCount = 0;
+            pumpNextTouchSegment();
         }
 
         @Override
         public void onCancelled(GestureDescription gestureDescription) {
-            mainHandler.post(() -> {
-                activeTouchStroke = null;
-                touchPumpRunning = false;
-            });
+            activeTouchStroke = null;
+            touchPumpRunning = false;
+            if (pointerPressed && consecutiveCancelCount < 4) {
+                consecutiveCancelCount++;
+                pendingRestartTouch = false;
+                mainHandler.postDelayed(() -> {
+                    if (pointerPressed && !touchPumpRunning) {
+                        startContinuousTouchOnMain();
+                    }
+                }, 45L);
+            } else if (pendingRestartTouch && pointerPressed) {
+                pendingRestartTouch = false;
+                startContinuousTouchOnMain();
+            }
         }
     };
 
@@ -1054,6 +1071,7 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         synchronized (dragPathLock) {
             pendingDragPoints.clear();
         }
+        desiredTouchGeneration++;
         pointerPressed = true;
         pressStartX = cursorX;
         pressStartY = cursorY;
@@ -1089,8 +1107,15 @@ public class TouchAirAccessibilityService extends AccessibilityService {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (touchPumpRunning && activeTouchStroke != null) {
+                if (activeTouchGeneration == desiredTouchGeneration) {
+                    return;
+                }
+                // A brand-new stroke started while previous stroke was still lifting; finish old & restart cleanly
+                pendingRestartTouch = true;
                 return;
             }
+            activeTouchGeneration = desiredTouchGeneration;
+            pendingRestartTouch = false;
             float[] pt = resolveCursorScreenPx(cursorX, cursorY);
             activeTouchPxX = pt[0];
             activeTouchPxY = pt[1];
@@ -1098,11 +1123,11 @@ public class TouchAirAccessibilityService extends AccessibilityService {
             Path downPath = new Path();
             downPath.moveTo(activeTouchPxX, activeTouchPxY);
             try {
-                activeTouchStroke = new GestureDescription.StrokeDescription(downPath, 0, DRAG_SEGMENT_MS, true);
+                activeTouchStroke = new GestureDescription.StrokeDescription(downPath, 0, INITIAL_DOWN_MS, true);
                 touchPumpRunning = true;
                 GestureDescription.Builder builder = new GestureDescription.Builder();
                 builder.addStroke(activeTouchStroke);
-                boolean dispatched = dispatchGesture(builder.build(), continuousTouchCallback, null);
+                boolean dispatched = dispatchGesture(builder.build(), continuousTouchCallback, mainHandler);
                 if (!dispatched) {
                     activeTouchStroke = null;
                     touchPumpRunning = false;
@@ -1121,6 +1146,34 @@ public class TouchAirAccessibilityService extends AccessibilityService {
             return;
         }
 
+        // If a brand-new pointerDown superseded this stroke, cleanly lift old touch first then start fresh
+        if (pendingRestartTouch || (pointerPressed && activeTouchGeneration != desiredTouchGeneration)) {
+            Path liftPath = new Path();
+            liftPath.moveTo(activeTouchPxX, activeTouchPxY);
+            try {
+                GestureDescription.StrokeDescription liftStroke =
+                    activeTouchStroke.continueStroke(liftPath, 0, 16L, false);
+                activeTouchStroke = null;
+                touchPumpRunning = false;
+                pendingRestartTouch = false;
+                GestureDescription.Builder b = new GestureDescription.Builder();
+                b.addStroke(liftStroke);
+                dispatchGesture(b.build(), null, mainHandler);
+            } catch (Exception ignored) {
+                activeTouchStroke = null;
+                touchPumpRunning = false;
+                pendingRestartTouch = false;
+            }
+            if (pointerPressed) {
+                mainHandler.postDelayed(() -> {
+                    if (pointerPressed && !touchPumpRunning) {
+                        startContinuousTouchOnMain();
+                    }
+                }, 24L);
+            }
+            return;
+        }
+
         List<float[]> batch;
         synchronized (dragPathLock) {
             if (pendingDragPoints.isEmpty()) {
@@ -1133,47 +1186,62 @@ public class TouchAirAccessibilityService extends AccessibilityService {
 
         Path segPath = new Path();
         segPath.moveTo(activeTouchPxX, activeTouchPxY);
+        boolean moved = false;
 
-        if (batch != null) {
-            for (int i = 0; i < batch.size(); i++) {
+        if (batch != null && !batch.isEmpty()) {
+            int maxPts = 12;
+            int step = Math.max(1, batch.size() / maxPts);
+            for (int i = 0; i < batch.size(); i += step) {
                 float[] normPt = batch.get(i);
                 float[] pxPt = resolveCursorScreenPx(normPt[0], normPt[1]);
                 float dist = (float) Math.hypot(pxPt[0] - activeTouchPxX, pxPt[1] - activeTouchPxY);
-                if (dist >= 0.5f) {
+                if (dist >= 1.0f) {
                     segPath.lineTo(pxPt[0], pxPt[1]);
                     activeTouchPxX = pxPt[0];
                     activeTouchPxY = pxPt[1];
+                    moved = true;
                 }
             }
         }
 
         float[] target = resolveCursorScreenPx(cursorX, cursorY);
         float finalDist = (float) Math.hypot(target[0] - activeTouchPxX, target[1] - activeTouchPxY);
-        if (finalDist >= 0.5f) {
+        if (finalDist >= 1.0f) {
             segPath.lineTo(target[0], target[1]);
             activeTouchPxX = target[0];
             activeTouchPxY = target[1];
+            moved = true;
         }
 
         boolean keepHolding = pointerPressed;
         try {
             if (keepHolding) {
-                activeTouchStroke = activeTouchStroke.continueStroke(segPath, 0, DRAG_SEGMENT_MS, true);
+                long segDuration = moved ? MOVE_SEGMENT_MS : HOLD_SEGMENT_MS;
+                activeTouchStroke = activeTouchStroke.continueStroke(segPath, 0, segDuration, true);
                 GestureDescription.Builder builder = new GestureDescription.Builder();
                 builder.addStroke(activeTouchStroke);
-                boolean ok = dispatchGesture(builder.build(), continuousTouchCallback, null);
+                boolean ok = dispatchGesture(builder.build(), continuousTouchCallback, mainHandler);
                 if (!ok) {
                     activeTouchStroke = null;
                     touchPumpRunning = false;
+                    if (pointerPressed && consecutiveCancelCount < 4) {
+                        consecutiveCancelCount++;
+                        mainHandler.postDelayed(() -> {
+                            if (pointerPressed && !touchPumpRunning) {
+                                startContinuousTouchOnMain();
+                            }
+                        }, 45L);
+                    }
                 }
             } else {
                 GestureDescription.StrokeDescription releaseStroke =
-                    activeTouchStroke.continueStroke(segPath, 0, 16L, false);
+                    activeTouchStroke.continueStroke(segPath, 0, RELEASE_SEGMENT_MS, false);
                 activeTouchStroke = null;
                 touchPumpRunning = false;
+                pendingRestartTouch = false;
                 GestureDescription.Builder builder = new GestureDescription.Builder();
                 builder.addStroke(releaseStroke);
-                dispatchGesture(builder.build(), null, null);
+                dispatchGesture(builder.build(), null, mainHandler);
                 if (cursorView != null) {
                     cursorView.postInvalidateOnAnimation();
                 }
@@ -1182,6 +1250,15 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         } catch (Exception ignored) {
             activeTouchStroke = null;
             touchPumpRunning = false;
+            pendingRestartTouch = false;
+            if (pointerPressed && consecutiveCancelCount < 4) {
+                consecutiveCancelCount++;
+                mainHandler.postDelayed(() -> {
+                    if (pointerPressed && !touchPumpRunning) {
+                        startContinuousTouchOnMain();
+                    }
+                }, 45L);
+            }
         }
     }
 
@@ -1191,9 +1268,10 @@ public class TouchAirAccessibilityService extends AccessibilityService {
             cursorView.postInvalidateOnAnimation();
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            // If the 36ms gesture pump is running, its onCompleted will immediately dispatch willContinue=false (ACTION_UP).
+            // If the gesture pump is active, its onCompleted immediately dispatches willContinue=false (ACTION_UP).
             if (!touchPumpRunning) {
                 activeTouchStroke = null;
+                pendingRestartTouch = false;
                 scheduleIdleHide();
             }
         } else {
@@ -1325,6 +1403,7 @@ public class TouchAirAccessibilityService extends AccessibilityService {
                     svc.showCursorOnMain(false);
                     break;
                 case "drag_lock":
+                case "draw_mode":
                     if (!dragLocked) {
                         dragLocked = true;
                         dragStartX = cursorX;

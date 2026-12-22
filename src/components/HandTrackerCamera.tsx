@@ -589,10 +589,18 @@ export function HandTrackerCamera({
                 }
               } else if (isDrawActive) {
                 ds.releaseFrames += 1;
-                if (ds.releaseFrames >= 2) {
+                if (ds.releaseFrames >= 4) {
                   releaseActiveDrawIfNeeded(true);
                   syncUiIfChanged(true, null, 0, false, false);
                 } else {
+                  // Keep tracking smoothly through transient 1-3 frame jitter so strokes never stall
+                  const targetX = Math.max(0.01, Math.min(0.99, mappedDraw.x + ds.offsetX));
+                  const targetY = Math.max(0.01, Math.min(0.99, mappedDraw.y + ds.offsetY));
+                  const prev = smoothedCursorRef.current ?? { x: targetX, y: targetY };
+                  const smoothX = prev.x + (targetX - prev.x) * 0.42;
+                  const smoothY = prev.y + (targetY - prev.y) * 0.42;
+                  smoothedCursorRef.current = { x: smoothX, y: smoothY };
+                  onAirCursorRef.current?.(smoothX, smoothY, source);
                   syncUiIfChanged(true, 'victory', 1, false, true);
                 }
               }
@@ -665,12 +673,22 @@ export function HandTrackerCamera({
                   syncUiIfChanged(true, 'pinch_click', 1, true, false);
                 }
               } else if (isPinchEngaged) {
-                // Confirm release across 2 consecutive frames so fast movement doesn't drop mid-drag
+                // Confirm release across 4 frames when actively dragging (2 frames for quick click)
                 ps.releaseFrames += 1;
-                if (ps.releaseFrames >= 2) {
+                const requiredReleaseFrames = isPinchDragging ? 4 : 2;
+                if (ps.releaseFrames >= requiredReleaseFrames) {
                   releaseActivePinchIfNeeded(now, true);
                   syncUiIfChanged(true, null, 0, false, false);
                 } else {
+                  if (isPinchDragging) {
+                    const targetX = Math.max(0.01, Math.min(0.99, mappedPinch.x + ps.offsetX));
+                    const targetY = Math.max(0.01, Math.min(0.99, mappedPinch.y + ps.offsetY));
+                    const prev = smoothedCursorRef.current ?? { x: targetX, y: targetY };
+                    const smoothX = prev.x + (targetX - prev.x) * 0.42;
+                    const smoothY = prev.y + (targetY - prev.y) * 0.42;
+                    smoothedCursorRef.current = { x: smoothX, y: smoothY };
+                    onAirCursorRef.current?.(smoothX, smoothY, source);
+                  }
                   syncUiIfChanged(true, 'pinch_click', isPinchDragging ? 1 : 0.4, isPinchDragging, false);
                 }
               }
@@ -727,7 +745,7 @@ export function HandTrackerCamera({
               syncUiIfChanged(true, null, 0, false, false);
             }
           } else {
-            // If hand leaves camera frame while pinching or drawing, tolerate brief 180ms occlusion then release safely
+            // If hand leaves camera frame while pinching or drawing, tolerate brief 350ms occlusion then release safely
             const ps = pinchStateRef.current;
             const ds = drawStateRef.current;
             ps.confirmFrames = 0;
@@ -735,14 +753,14 @@ export function HandTrackerCamera({
             if (ps.phase !== 'idle') {
               if (ps.lostHandSinceTs === 0) {
                 ps.lostHandSinceTs = now;
-              } else if (now - ps.lostHandSinceTs > 180) {
+              } else if (now - ps.lostHandSinceTs > 350) {
                 releaseActivePinchIfNeeded(now, true);
               }
             }
             if (ds.active) {
               if (ds.lostHandSinceTs === 0) {
                 ds.lostHandSinceTs = now;
-              } else if (now - ds.lostHandSinceTs > 180) {
+              } else if (now - ds.lostHandSinceTs > 350) {
                 releaseActiveDrawIfNeeded(true);
               }
             }

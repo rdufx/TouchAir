@@ -302,7 +302,8 @@ export function TouchpadSurface({
         const isDrawMode = settings.touchpad.twoFingerDrawMode ?? true;
         if (isDrawMode) {
           // 2-Finger Draw / Continuous Press-and-Hold Move Mode (Samsung Notes, 3D rotate, drag)
-          if (!gs.twoFingerDrawing && gs.twoFingerTravel >= 6) {
+          if (!gs.twoFingerDrawing && gs.twoFingerTravel >= 4) {
+            flushPendingCursorDelta();
             gs.twoFingerDrawing = true;
             setTwoFingerDrawing(true);
             triggerHaptic(settings.touchpad.hapticFeedback, 10);

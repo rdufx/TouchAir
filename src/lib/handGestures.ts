@@ -112,8 +112,10 @@ export function classifyHandLandmarks(
   const pinkyOpen = isFingerExtended(landmarks, 17, 18, 20);
 
   // Hysteresis for smooth continuous 2-finger drawing when hand tilts/moves quickly
-  const indexOpenRelaxed = wasTwoFingerDraw ? isFingerExtended(landmarks, 5, 6, 8, 1.02, 1.1) : indexOpen;
-  const middleOpenRelaxed = wasTwoFingerDraw ? isFingerExtended(landmarks, 9, 10, 12, 1.02, 1.1) : middleOpen;
+  const indexOpenRelaxed = wasTwoFingerDraw ? isFingerExtended(landmarks, 5, 6, 8, 1.01, 1.08) : indexOpen;
+  const middleOpenRelaxed = wasTwoFingerDraw ? isFingerExtended(landmarks, 9, 10, 12, 1.01, 1.08) : middleOpen;
+  const ringOpenStrict = wasTwoFingerDraw ? isFingerExtended(landmarks, 13, 14, 16, 1.14, 1.26) : ringOpen;
+  const pinkyOpenStrict = wasTwoFingerDraw ? isFingerExtended(landmarks, 17, 18, 20, 1.14, 1.26) : pinkyOpen;
 
   const extendedCount = [thumbOpen, indexOpen, middleOpen, ringOpen, pinkyOpen].filter(Boolean).length;
 
@@ -133,13 +135,13 @@ export function classifyHandLandmarks(
   };
 
   // Hysteresis prevents accidental drop-and-regrab jitter while dragging across the screen:
-  // Engage pinch easily (< 0.31), stay pinched while moving until fingers clearly open (>= 0.42).
+  // Engage pinch cleanly (< 0.37), stay pinched while moving across viewing angles until clearly opened (>= 0.52).
   const isClosedFistPose = !indexOpen && !middleOpen && !ringOpen && !pinkyOpen && !thumbOpen;
   const isPinching = wasPinching
-    ? pinchDist < 0.42 && !(thumbOpen && indexOpen && middleOpen && ringOpen && pinkyOpen && pinchDist > 0.36)
-    : pinchDist < (wasTwoFingerDraw ? 0.24 : 0.31) && !isClosedFistPose;
+    ? pinchDist < 0.52 && !(thumbOpen && indexOpen && middleOpen && ringOpen && pinkyOpen && pinchDist > 0.42)
+    : pinchDist < (wasTwoFingerDraw ? 0.23 : 0.37) && !isClosedFistPose;
 
-  const isTwoFingerDraw = !isPinching && indexOpenRelaxed && middleOpenRelaxed && !ringOpen && !pinkyOpen;
+  const isTwoFingerDraw = !isPinching && indexOpenRelaxed && middleOpenRelaxed && !ringOpenStrict && !pinkyOpenStrict;
 
   let gesture: HandGestureId | 'pointing' | null = null;
   let confidence = 0.85;
