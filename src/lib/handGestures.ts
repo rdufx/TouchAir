@@ -35,9 +35,11 @@ export interface HandDetectionResult {
   confidence: number;
   isPointing: boolean;
   isPinching: boolean;
+  isTwoFingerDraw: boolean;
   pinchRatio: number;
   indexTip: { x: number; y: number };
   pinchPoint: { x: number; y: number };
+  twoFingerPoint: { x: number; y: number };
   palmCenter: { x: number; y: number };
   extendedCount: number;
 }
@@ -52,7 +54,9 @@ function isFingerExtended(
   landmarks: NormalizedLandmark[],
   mcpIdx: number,
   pipIdx: number,
-  tipIdx: number
+  tipIdx: number,
+  pipFactor = 1.07,
+  mcpFactor = 1.18
 ): boolean {
   const wrist = landmarks[0];
   const mcp = landmarks[mcpIdx];
@@ -63,7 +67,7 @@ function isFingerExtended(
   const distPip = dist2D(wrist, pip);
   const distMcp = dist2D(wrist, mcp);
 
-  return distTip > distPip * 1.07 && distTip > distMcp * 1.18;
+  return distTip > distPip * pipFactor && distTip > distMcp * mcpFactor;
 }
 
 function isThumbExtended(landmarks: NormalizedLandmark[]): boolean {
@@ -85,7 +89,8 @@ function isThumbExtended(landmarks: NormalizedLandmark[]): boolean {
 
 export function classifyHandLandmarks(
   landmarks: NormalizedLandmark[],
-  wasPinching = false
+  wasPinching = false,
+  wasTwoFingerDraw = false
 ): HandDetectionResult {
   const wrist = landmarks[0];
   const thumbTip = landmarks[4];
@@ -94,6 +99,7 @@ export function classifyHandLandmarks(
   const indexMcp = landmarks[5];
   const indexTip = landmarks[8];
   const middleMcp = landmarks[9];
+  const middleTip = landmarks[12];
   const pinkyMcp = landmarks[17];
 
   const palmScale = Math.max(dist2D(wrist, middleMcp), dist2D(indexMcp, pinkyMcp), 0.05);
@@ -104,6 +110,10 @@ export function classifyHandLandmarks(
   const middleOpen = isFingerExtended(landmarks, 9, 10, 12);
   const ringOpen = isFingerExtended(landmarks, 13, 14, 16);
   const pinkyOpen = isFingerExtended(landmarks, 17, 18, 20);
+
+  // Hysteresis for smooth continuous 2-finger drawing when hand tilts/moves quickly
+  const indexOpenRelaxed = wasTwoFingerDraw ? isFingerExtended(landmarks, 5, 6, 8, 1.02, 1.1) : indexOpen;
+  const middleOpenRelaxed = wasTwoFingerDraw ? isFingerExtended(landmarks, 9, 10, 12, 1.02, 1.1) : middleOpen;
 
   const extendedCount = [thumbOpen, indexOpen, middleOpen, ringOpen, pinkyOpen].filter(Boolean).length;
 
@@ -117,12 +127,19 @@ export function classifyHandLandmarks(
     y: (thumbTip.y + indexTip.y) * 0.5,
   };
 
+  const twoFingerPoint = {
+    x: (indexTip.x + middleTip.x) * 0.5,
+    y: (indexTip.y + middleTip.y) * 0.5,
+  };
+
   // Hysteresis prevents accidental drop-and-regrab jitter while dragging across the screen:
   // Engage pinch easily (< 0.31), stay pinched while moving until fingers clearly open (>= 0.42).
   const isClosedFistPose = !indexOpen && !middleOpen && !ringOpen && !pinkyOpen && !thumbOpen;
   const isPinching = wasPinching
     ? pinchDist < 0.42 && !(thumbOpen && indexOpen && middleOpen && ringOpen && pinkyOpen && pinchDist > 0.36)
-    : pinchDist < 0.31 && !isClosedFistPose;
+    : pinchDist < (wasTwoFingerDraw ? 0.24 : 0.31) && !isClosedFistPose;
+
+  const isTwoFingerDraw = !isPinching && indexOpenRelaxed && middleOpenRelaxed && !ringOpen && !pinkyOpen;
 
   let gesture: HandGestureId | 'pointing' | null = null;
   let confidence = 0.85;
@@ -132,25 +149,25 @@ export function classifyHandLandmarks(
     gesture = 'pinch_click';
     confidence = Math.min(0.98, 0.78 + Math.max(0, 0.42 - pinchDist) * 0.8);
   }
-  // 2. Open Palm (all 5 fingers open)
+  // 2. Two-finger draw / press-and-hold mode (index + middle open)
+  else if (isTwoFingerDraw) {
+    gesture = 'victory';
+    confidence = 0.93;
+  }
+  // 3. Open Palm (all 5 fingers open)
   else if (thumbOpen && indexOpen && middleOpen && ringOpen && pinkyOpen) {
     gesture = 'open_palm';
     confidence = 0.94;
   }
-  // 3. Four Fingers (thumb tucked, 4 fingers up)
+  // 4. Four Fingers (thumb tucked, 4 fingers up)
   else if (!thumbOpen && indexOpen && middleOpen && ringOpen && pinkyOpen) {
     gesture = 'four_fingers';
     confidence = 0.9;
   }
-  // 4. Three Fingers (index + middle + ring)
+  // 5. Three Fingers (index + middle + ring)
   else if (indexOpen && middleOpen && ringOpen && !pinkyOpen) {
     gesture = 'three_fingers';
     confidence = 0.89;
-  }
-  // 5. Victory / Peace (index + middle)
-  else if (indexOpen && middleOpen && !ringOpen && !pinkyOpen) {
-    gesture = 'victory';
-    confidence = 0.92;
   }
   // 6. Rock sign (index + pinky)
   else if (indexOpen && !middleOpen && !ringOpen && pinkyOpen) {
@@ -188,9 +205,11 @@ export function classifyHandLandmarks(
     confidence,
     isPointing: gesture === 'pointing',
     isPinching,
+    isTwoFingerDraw,
     pinchRatio: pinchDist,
     indexTip: { x: indexTip.x, y: indexTip.y },
     pinchPoint,
+    twoFingerPoint,
     palmCenter,
     extendedCount,
   };

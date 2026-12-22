@@ -34,6 +34,7 @@ export type ActionId =
   | 'middle_click'
   | 'double_click'
   | 'drag_lock'
+  | 'draw_mode'
   | 'home'
   | 'back'
   | 'recents'
@@ -181,6 +182,7 @@ export const ACTION_CATALOG: ActionDefinition[] = [
   { id: 'middle_click', label: 'Orta Tık', category: 'İmleç ve Tıklama', shortcutHint: 'MMB' },
   { id: 'double_click', label: 'Çift Tık', category: 'İmleç ve Tıklama', shortcutHint: '2× LMB' },
   { id: 'drag_lock', label: 'Sürükle Bırak Kilidi', category: 'İmleç ve Tıklama', shortcutHint: 'Hold' },
+  { id: 'draw_mode', label: 'Çizim / Basılı Tutarak Hareket Modu', category: 'İmleç ve Tıklama', shortcutHint: 'Draw' },
 
   { id: 'home', label: 'Ana Ekran', category: 'Sistem', shortcutHint: 'Home' },
   { id: 'back', label: 'Geri Dön', category: 'Sistem', shortcutHint: 'Back' },
@@ -236,7 +238,11 @@ export const HAND_GESTURES: GestureMetadata[] = [
     label: 'Başparmak-İşaret Kıstırma (Tıkla / Basılı Taşı)',
     description: 'Kısa kıstırıp bırak: Sol Tık · Uzatıp veya kaydırarak tut: Basılı tutarak sürükle / çiz',
   },
-  { id: 'victory', label: 'Zafer İşareti (V)', description: 'İşaret ve orta parmak açık, diğerleri kapalı' },
+  {
+    id: 'victory',
+    label: 'İki Parmak (Çizim / Basılı Hareket)',
+    description: 'İşaret ve orta parmak açıkken basılı tutarak çizer veya taşır; kapatınca bırakır',
+  },
   { id: 'thumbs_up', label: 'Başparmak Yukarı', description: 'Sadece başparmak yukarı yönlü açık' },
   { id: 'thumbs_down', label: 'Başparmak Aşağı', description: 'Sadece başparmak aşağı yönlü açık' },
   { id: 'three_fingers', label: 'Üç Parmak', description: 'İşaret, orta ve yüzük parmağı açık' },
@@ -263,7 +269,7 @@ export const DEFAULT_HAND_MAPPINGS: Record<HandGestureId, ActionId> = {
   open_palm: 'media_play_pause',
   closed_fist: 'volume_mute',
   pinch_click: 'left_click',
-  victory: 'screenshot',
+  victory: 'draw_mode',
   thumbs_up: 'volume_up',
   thumbs_down: 'volume_down',
   three_fingers: 'recents',
@@ -310,8 +316,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   syncCameraMappings: false,
   customShortcutLabel: 'Ctrl+Shift+S',
   customServerUrl: '',
-  githubRepo: '',
-  autoCheckUpdates: true,
+  githubRepo: 'rdufx/TouchAir',
+  autoCheckUpdates: false,
   theme: 'dark',
 };
 

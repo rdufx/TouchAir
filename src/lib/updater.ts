@@ -22,7 +22,7 @@ export interface GithubUpdateCheckResult {
 }
 
 export interface NativeUpdateProgress {
-  status: 'idle' | 'downloading' | 'needs_install_permission' | 'ready_to_install' | 'error';
+  status: 'idle' | 'downloading' | 'needs_install_permission' | 'ready_to_install' | 'signature_mismatch' | 'error';
   progress: number;
   downloadedBytes: number;
   totalBytes: number;
@@ -31,10 +31,12 @@ export interface NativeUpdateProgress {
 
 interface UpdaterBridge {
   getAppVersionInfo?: () => string;
+  checkGithubRelease?: (repo: string) => void;
   canRequestPackageInstalls?: () => boolean;
   openInstallPermissionSettings?: () => void;
   downloadAndInstallUpdate?: (url: string, fileName: string) => void;
   installPendingUpdate?: () => boolean;
+  uninstallCurrentApp?: () => void;
   openExternalUrl?: (url: string) => void;
 }
 
@@ -55,7 +57,8 @@ interface GithubReleasePayload {
 
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
-export const BUILD_GITHUB_REPO = (import.meta.env.VITE_GITHUB_REPO ?? '').trim();
+export const DEFAULT_GITHUB_REPO = 'rdufx/TouchAir';
+export const BUILD_GITHUB_REPO = (import.meta.env.VITE_GITHUB_REPO ?? '').trim() || DEFAULT_GITHUB_REPO;
 export const BUILD_APP_VERSION = (import.meta.env.VITE_APP_VERSION ?? '1.0.0').trim();
 export const BUILD_APP_VERSION_CODE = Number(import.meta.env.VITE_APP_VERSION_CODE ?? '1') || 1;
 
@@ -113,7 +116,7 @@ export function normalizeGithubRepo(input: string): string {
 export function resolveEffectiveGithubRepo(userConfiguredRepo: string): string {
   const normalizedUser = normalizeGithubRepo(userConfiguredRepo);
   if (normalizedUser) return normalizedUser;
-  return normalizeGithubRepo(BUILD_GITHUB_REPO);
+  return normalizeGithubRepo(BUILD_GITHUB_REPO) || DEFAULT_GITHUB_REPO;
 }
 
 function parseVersionParts(raw: string): number[] {
@@ -142,6 +145,108 @@ export function compareVersions(latestRaw: string, currentRaw: string): number {
   return 0;
 }
 
+interface NativeReleasePayload {
+  ok?: boolean;
+  tag?: string;
+  downloadUrl?: string;
+  fileName?: string;
+  sizeBytes?: number;
+  releaseHtmlUrl?: string;
+  releaseNotes?: string;
+  publishedAt?: string;
+  error?: string;
+}
+
+function checkGithubReleaseViaNative(repo: string): Promise<NativeReleasePayload | null> {
+  const b = getUpdaterBridge();
+  if (!b || typeof b.checkGithubRelease !== 'function' || typeof window === 'undefined') {
+    return Promise.resolve(null);
+  }
+
+  return new Promise((resolve) => {
+    const win = window as unknown as { __asafAirReleaseCheckResult?: (b64: string) => void };
+    let settled = false;
+    const finish = (val: NativeReleasePayload | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      delete win.__asafAirReleaseCheckResult;
+      resolve(val);
+    };
+
+    const timer = window.setTimeout(() => {
+      finish({ ok: false, error: 'GitHub sürüm kontrolü zaman aşımına uğradı.' });
+    }, 15000);
+
+    win.__asafAirReleaseCheckResult = (b64: string) => {
+      try {
+        const decoded = decodeBase64Utf8(b64);
+        const parsed = JSON.parse(decoded) as NativeReleasePayload;
+        finish(parsed);
+      } catch {
+        finish({ ok: false, error: 'GitHub yanıtı çözümlenemedi.' });
+      }
+    };
+
+    try {
+      b.checkGithubRelease!(repo);
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+function buildUpdateResultFromRelease(
+  repo: string,
+  installed: AppVersionInfo,
+  tag: string,
+  downloadUrl: string | undefined,
+  fileName: string | undefined,
+  sizeBytes: number | undefined,
+  releaseHtmlUrl: string | undefined,
+  releaseNotes: string | undefined,
+  publishedAt: string | undefined
+): GithubUpdateCheckResult {
+  const cleanTag = tag.trim();
+  const latestVersion = cleanTag.replace(/^v/i, '') || installed.versionName;
+  const resolvedDownloadUrl =
+    downloadUrl ||
+    (cleanTag ? `https://github.com/${repo}/releases/download/${cleanTag}/AsafAir-${cleanTag}.apk` : undefined);
+  const resolvedFileName = fileName || `AsafAir-${cleanTag || 'latest'}.apk`;
+
+  const isNewer = latestVersion ? compareVersions(latestVersion, installed.versionName) > 0 : false;
+
+  if (isNewer && resolvedDownloadUrl) {
+    return {
+      status: 'update_available',
+      repo,
+      currentVersion: installed.versionName,
+      currentVersionCode: installed.versionCode,
+      latestVersion,
+      latestTag: cleanTag || `v${latestVersion}`,
+      downloadUrl: resolvedDownloadUrl,
+      fileName: resolvedFileName,
+      sizeBytes: sizeBytes && sizeBytes > 0 ? sizeBytes : undefined,
+      releaseHtmlUrl,
+      releaseNotes: (releaseNotes ?? '').trim(),
+      publishedAt,
+    };
+  }
+
+  return {
+    status: 'up_to_date',
+    repo,
+    currentVersion: installed.versionName,
+    currentVersionCode: installed.versionCode,
+    latestVersion: latestVersion || installed.versionName,
+    latestTag: cleanTag || `v${installed.versionName}`,
+    downloadUrl: resolvedDownloadUrl,
+    fileName: resolvedFileName,
+    releaseHtmlUrl,
+    publishedAt,
+  };
+}
+
 export async function checkGithubForUpdate(userConfiguredRepo: string): Promise<GithubUpdateCheckResult> {
   const installed = getInstalledAppVersion();
   const repo = resolveEffectiveGithubRepo(userConfiguredRepo);
@@ -152,12 +257,39 @@ export async function checkGithubForUpdate(userConfiguredRepo: string): Promise<
       repo: '',
       currentVersion: installed.versionName,
       currentVersionCode: installed.versionCode,
-      errorMessage: 'GitHub depo adresi tanımlı değil (Ayarlar → Android & Profil bölümünden girebilirsiniz).',
+      errorMessage: 'GitHub depo adresi tanımlı değil. Aşağıdaki alana "kullaniciadi/depo" girip tekrar deneyin.',
     };
   }
 
+  // 1. On Android APK, run the check natively via Java HttpURLConnection (no WebView CORS & includes redirect fallback)
+  const nativeRes = await checkGithubReleaseViaNative(repo);
+  if (nativeRes !== null) {
+    if (nativeRes.ok && nativeRes.tag) {
+      return buildUpdateResultFromRelease(
+        repo,
+        installed,
+        nativeRes.tag,
+        nativeRes.downloadUrl,
+        nativeRes.fileName,
+        nativeRes.sizeBytes,
+        nativeRes.releaseHtmlUrl,
+        nativeRes.releaseNotes,
+        nativeRes.publishedAt
+      );
+    }
+    return {
+      status: 'error',
+      repo,
+      currentVersion: installed.versionName,
+      currentVersionCode: installed.versionCode,
+      errorMessage:
+        nativeRes.error || 'GitHub Releases üzerinde yayınlanmış sürüm bulunamadı veya internet bağlantısı yok.',
+    };
+  }
+
+  // 2. Web preview fallback using GitHub REST API
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), 9000);
+  const timeout = window.setTimeout(() => controller.abort(), 10000);
 
   try {
     const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
@@ -191,46 +323,24 @@ export async function checkGithubForUpdate(userConfiguredRepo: string): Promise<
     }
 
     const release = (await res.json()) as GithubReleasePayload;
-    const tag = String(release.tag_name ?? '').trim();
-    const latestVersion = tag.replace(/^v/i, '') || String(release.name ?? '').trim();
+    const tag = String(release.tag_name ?? release.name ?? '').trim();
     const assets = Array.isArray(release.assets) ? release.assets : [];
 
-    // Prefer versioned AsafAir-v*.apk, fallback to any .apk asset
     const apkAsset =
       assets.find((a) => a.name && /^AsafAir-v.*\.apk$/i.test(a.name)) ??
       assets.find((a) => a.name && /\.apk$/i.test(a.name));
 
-    const isNewer = latestVersion ? compareVersions(latestVersion, installed.versionName) > 0 : false;
-
-    if (isNewer && apkAsset?.browser_download_url) {
-      return {
-        status: 'update_available',
-        repo,
-        currentVersion: installed.versionName,
-        currentVersionCode: installed.versionCode,
-        latestVersion,
-        latestTag: tag || `v${latestVersion}`,
-        downloadUrl: apkAsset.browser_download_url,
-        fileName: apkAsset.name ?? `AsafAir-${tag || 'latest'}.apk`,
-        sizeBytes: apkAsset.size,
-        releaseHtmlUrl: release.html_url,
-        releaseNotes: (release.body ?? '').trim(),
-        publishedAt: release.published_at,
-      };
-    }
-
-    return {
-      status: 'up_to_date',
+    return buildUpdateResultFromRelease(
       repo,
-      currentVersion: installed.versionName,
-      currentVersionCode: installed.versionCode,
-      latestVersion: latestVersion || installed.versionName,
-      latestTag: tag || `v${installed.versionName}`,
-      downloadUrl: apkAsset?.browser_download_url,
-      fileName: apkAsset?.name,
-      releaseHtmlUrl: release.html_url,
-      publishedAt: release.published_at,
-    };
+      installed,
+      tag,
+      apkAsset?.browser_download_url,
+      apkAsset?.name,
+      apkAsset?.size,
+      release.html_url,
+      release.body,
+      release.published_at
+    );
   } catch (err) {
     const isAbort = err instanceof DOMException && err.name === 'AbortError';
     return {
@@ -302,6 +412,19 @@ export function openNativeExternalUrl(url: string): boolean {
     const b = getUpdaterBridge();
     if (b && typeof b.openExternalUrl === 'function') {
       b.openExternalUrl(url);
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export function triggerNativeUninstallApp(): boolean {
+  try {
+    const b = getUpdaterBridge();
+    if (b && typeof b.uninstallCurrentApp === 'function') {
+      b.uninstallCurrentApp();
       return true;
     }
   } catch {

@@ -51,6 +51,18 @@ jobs:
           path: ~/.android/debug.keystore
           key: asafair-debug-keystore-v1
 
+      - name: Restore permanent keystore from secret if configured
+        env:
+          KEYSTORE_B64: ${{ secrets.ASAFAIR_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${KEYSTORE_B64}" ]]; then
+            mkdir -p ~/.android
+            echo "${KEYSTORE_B64}" | base64 -d > ~/.android/debug.keystore
+            echo "Restored permanent Android signing keystore from ASAFAIR_KEYSTORE_BASE64 secret."
+          fi
+
       - name: Setup Android SDK
         shell: bash
         run: |
@@ -132,6 +144,7 @@ jobs:
           test -f android/app/src/main/java/com/asafair/pad/TouchAirLanTransport.java
           test -f android/app/src/main/java/com/asafair/pad/AsafAirBackgroundService.java
           test -f android/app/src/main/java/com/asafair/pad/AsafAirUpdater.java
+          test -f android/app/src/main/java/com/asafair/pad/AsafAirInstallReceiver.java
           test -f android/app/src/main/res/xml/touchair_accessibility_service.xml
           test -f android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
           test -f android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png

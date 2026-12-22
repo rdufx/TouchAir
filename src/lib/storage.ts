@@ -411,9 +411,25 @@ export function loadSettings(): AppSettings {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    const phoneHandMappings = {
+      ...DEFAULT_HAND_MAPPINGS,
+      ...(parsed.phoneHandMappings ?? {}),
+    };
+    const tabletHandMappings = {
+      ...DEFAULT_HAND_MAPPINGS,
+      ...(parsed.tabletHandMappings ?? {}),
+    };
+    if (phoneHandMappings.victory === 'screenshot') {
+      phoneHandMappings.victory = 'draw_mode';
+    }
+    if (tabletHandMappings.victory === 'screenshot') {
+      tabletHandMappings.victory = 'draw_mode';
+    }
+
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      githubRepo: (parsed.githubRepo ?? '').trim() || DEFAULT_SETTINGS.githubRepo,
       touchpad: {
         ...DEFAULT_SETTINGS.touchpad,
         ...(parsed.touchpad ?? {}),
@@ -430,14 +446,8 @@ export function loadSettings(): AppSettings {
         ...DEFAULT_TOUCH_MAPPINGS,
         ...(parsed.touchMappings ?? {}),
       },
-      phoneHandMappings: {
-        ...DEFAULT_HAND_MAPPINGS,
-        ...(parsed.phoneHandMappings ?? {}),
-      },
-      tabletHandMappings: {
-        ...DEFAULT_HAND_MAPPINGS,
-        ...(parsed.tabletHandMappings ?? {}),
-      },
+      phoneHandMappings,
+      tabletHandMappings,
     };
   } catch {
     return DEFAULT_SETTINGS;
