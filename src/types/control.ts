@@ -188,8 +188,8 @@ export const ACTION_CATALOG: ActionDefinition[] = [
   { id: 'double_click', label: 'Çift Tık', category: 'İmleç ve Tıklama', shortcutHint: '2× LMB' },
   { id: 'drag_lock', label: 'Sürükle Bırak Kilidi', category: 'İmleç ve Tıklama', shortcutHint: 'Hold' },
   { id: 'draw_mode', label: 'Çizim / Taşıma / Basılı Hareket Modu', category: 'İmleç ve Tıklama', shortcutHint: 'Draw' },
-  { id: 'two_hand_mode', label: 'Çift El Modu (Rock · Ses & Oynat)', category: 'İmleç ve Tıklama', shortcutHint: '2-Hand' },
-  { id: 'two_hand_zoom_mode', label: 'Çift El Zoom Modu (4 Parmak)', category: 'İmleç ve Tıklama', shortcutHint: 'Zoom' },
+  { id: 'two_hand_mode', label: 'Çift El Modu 1 (Rock · Ses & Oynat)', category: 'İmleç ve Tıklama', shortcutHint: '2-El 1' },
+  { id: 'two_hand_zoom_mode', label: 'Çift El Modu 2 (4 Parmak · Zoom)', category: 'İmleç ve Tıklama', shortcutHint: '2-El 2' },
 
   { id: 'home', label: 'Ana Ekran', category: 'Sistem', shortcutHint: 'Home' },
   { id: 'back', label: 'Geri Dön', category: 'Sistem', shortcutHint: 'Back' },
@@ -255,13 +255,13 @@ export const HAND_GESTURES: GestureMetadata[] = [
   { id: 'three_fingers', label: 'Üç Parmak', description: 'İşaret, orta ve yüzük parmağı açık' },
   {
     id: 'four_fingers',
-    label: 'Dört Parmak (Çift El Zoom Modu)',
-    description: 'Ana elde 4 parmak açıkken 2. elin başparmak–işaret parmağı mesafesiyle Zoom kontrolü yapar',
+    label: 'Dört Parmak (2. Çift El Modu · Zoom)',
+    description: 'Ana elde 4 parmak açıkken 2. çift el modunu açar; 2. elin başparmak–işaret parmağı mesafesi Zoom yapar',
   },
   {
     id: 'rock_sign',
-    label: 'Rock İşareti (Çift El Modu)',
-    description: 'İşaret ve serçe parmak açıkken 2. el komutlarını (Ses, Oynat/Duraklat) açar',
+    label: 'Rock İşareti (1. Çift El Modu · Ses/Oynat)',
+    description: 'İşaret ve serçe parmak açıkken 1. çift el modunu (Ses, Oynat/Duraklat) açar',
   },
 ];
 

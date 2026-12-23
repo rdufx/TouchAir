@@ -126,13 +126,25 @@ export function isHandMakingRockSign(landmarks: NormalizedLandmark[], wasRockSig
  * with hold hysteresis so 4-Finger Two-Hand Zoom Mode stays super steady.
  */
 export function isHandMakingFourFingers(landmarks: NormalizedLandmark[], wasFourFingers = false): boolean {
-  const pipF = wasFourFingers ? 0.97 : 1.05;
-  const mcpF = wasFourFingers ? 1.05 : 1.15;
+  const wrist = landmarks[0];
+  const thumbMcp = landmarks[2];
+  const thumbTip = landmarks[4];
+  const indexMcp = landmarks[5];
+  const pinkyMcp = landmarks[17];
+  const palmWidth = Math.max(dist2D(indexMcp, pinkyMcp), 0.04);
+
+  const pipF = wasFourFingers ? 0.96 : 1.04;
+  const mcpF = wasFourFingers ? 1.04 : 1.14;
   const indexUp = isFingerExtended(landmarks, 5, 6, 8, pipF, mcpF);
   const middleUp = isFingerExtended(landmarks, 9, 10, 12, pipF, mcpF);
   const ringUp = isFingerExtended(landmarks, 13, 14, 16, pipF, mcpF);
-  const pinkyUp = isFingerExtended(landmarks, 17, 18, 20, wasFourFingers ? 0.95 : 1.03, wasFourFingers ? 1.03 : 1.13);
-  const thumbWideOpen = isThumbExtended(landmarks, wasFourFingers ? 0.78 : 0.62);
+  const pinkyUp = isFingerExtended(landmarks, 17, 18, 20, wasFourFingers ? 0.94 : 1.02, wasFourFingers ? 1.02 : 1.12);
+
+  // Thumb is tucked (4-finger pose) whenever folded across palm or not splayed wide out to the side
+  const thumbTuckedAcrossPalm =
+    dist2D(thumbTip, pinkyMcp) < palmWidth * (wasFourFingers ? 1.24 : 1.14) ||
+    dist2D(thumbTip, wrist) < dist2D(thumbMcp, wrist) * 1.15;
+  const thumbWideOpen = !thumbTuckedAcrossPalm && isThumbExtended(landmarks, wasFourFingers ? 0.88 : 0.74);
 
   return indexUp && middleUp && ringUp && pinkyUp && !thumbWideOpen;
 }

@@ -70,8 +70,8 @@ const GESTURE_LABELS: Record<HandGestureId | 'pointing', string> = {
   thumbs_up: 'Başparmak Yukarı',
   thumbs_down: 'Başparmak Aşağı',
   three_fingers: 'Üç Parmak',
-  four_fingers: 'Dört Parmak (Çift El Zoom Modu)',
-  rock_sign: 'Rock İşareti (Çift El Modu)',
+  four_fingers: 'Dört Parmak (2. Çift El Modu · Zoom)',
+  rock_sign: 'Rock İşareti (1. Çift El Modu · Ses/Oynat)',
   pointing: 'İşaret Parmağı (Hava İmleci)',
 };
 
@@ -1469,12 +1469,12 @@ export function HandTrackerCamera({
                 <span>
                   {twoHandActive
                     ? secondaryDetected
-                      ? 'Çift El Modu (2 El Aktif)'
-                      : 'Çift El Modu (2. El Bekleniyor)'
+                      ? '1. Çift El Modu · Rock (2 El Aktif)'
+                      : '1. Çift El Modu · Rock (2. El Bekleniyor)'
                     : fourFingerZoomActive
                       ? secondaryDetected
-                        ? 'Çift El Zoom (2 El Aktif)'
-                        : 'Çift El Zoom (2. El Bekleniyor)'
+                        ? '2. Çift El Modu · Zoom (2 El Aktif)'
+                        : '2. Çift El Modu · Zoom (2. El Bekleniyor)'
                       : handDetected
                         ? 'Ana El Algılandı'
                         : 'El Bekleniyor'}
@@ -1670,12 +1670,12 @@ export function HandTrackerCamera({
       <div className="px-4 py-3 border-t border-slate-200 dark:border-[#262B35] space-y-2.5">
         <div className="rounded-xl bg-slate-50 dark:bg-[#12161E] border border-slate-200/80 dark:border-[#242A36] px-3 py-2 text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-3 gap-y-1">
           <span className="font-semibold text-cyan-700 dark:text-cyan-400">
-            Çift El Zoom (Ana El: 4 Parmak):
+            2. Çift El Modu (Ana El: 4 Parmak):
           </span>
           <span>2. El Baş+İşaret → Zoom +/- ({zoomSensitivity.toFixed(1)}×)</span>
           <span>·</span>
           <span className="font-semibold text-purple-600 dark:text-purple-400">
-            Çift El Medya (Ana El: Rock):
+            1. Çift El Modu (Ana El: Rock):
           </span>
           <span>2. El Baş+İşaret → Ses</span>
           <span>·</span>

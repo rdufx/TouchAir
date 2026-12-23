@@ -8,6 +8,7 @@ import {
 } from '../types/control';
 
 const SETTINGS_STORAGE_KEY = 'touchair_settings_v1';
+const FOUR_FINGERS_ZOOM_MIGRATION_KEY = 'asafair_migrated_4f_zoom_v2';
 const ROOM_STORAGE_KEY = 'touchair_last_room_v1';
 const LAN_HOST_STORAGE_KEY = 'touchair_lan_host_v1';
 const TAILSCALE_TARGETS_STORAGE_KEY = 'asafair_tailscale_targets_v1';
@@ -446,14 +447,23 @@ export function loadSettings(): AppSettings {
     if (tabletHandMappings.rock_sign === 'toggle_laser') {
       tabletHandMappings.rock_sign = 'two_hand_mode';
     }
-    if (phoneHandMappings.four_fingers === 'notifications') {
+    const needsFourFingersZoomMigration = !localStorage.getItem(FOUR_FINGERS_ZOOM_MIGRATION_KEY);
+    if (
+      needsFourFingersZoomMigration ||
+      phoneHandMappings.four_fingers === 'notifications' ||
+      phoneHandMappings.four_fingers === 'scroll_down'
+    ) {
       phoneHandMappings.four_fingers = 'two_hand_zoom_mode';
     }
-    if (tabletHandMappings.four_fingers === 'notifications') {
+    if (
+      needsFourFingersZoomMigration ||
+      tabletHandMappings.four_fingers === 'notifications' ||
+      tabletHandMappings.four_fingers === 'scroll_down'
+    ) {
       tabletHandMappings.four_fingers = 'two_hand_zoom_mode';
     }
 
-    return {
+    const mergedSettings: AppSettings = {
       ...DEFAULT_SETTINGS,
       ...parsed,
       githubRepo: (parsed.githubRepo ?? '').trim() || DEFAULT_SETTINGS.githubRepo,
@@ -476,6 +486,17 @@ export function loadSettings(): AppSettings {
       phoneHandMappings,
       tabletHandMappings,
     };
+
+    if (needsFourFingersZoomMigration) {
+      try {
+        localStorage.setItem(FOUR_FINGERS_ZOOM_MIGRATION_KEY, '1');
+        localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(mergedSettings));
+      } catch {
+        // ignore storage errors
+      }
+    }
+
+    return mergedSettings;
   } catch {
     return DEFAULT_SETTINGS;
   }
