@@ -35,6 +35,7 @@ export type ActionId =
   | 'double_click'
   | 'drag_lock'
   | 'draw_mode'
+  | 'two_hand_mode'
   | 'home'
   | 'back'
   | 'recents'
@@ -156,6 +157,7 @@ export type WsClientMessage =
   | { type: 'pointer:down'; x?: number; y?: number; source: InputSource }
   | { type: 'pointer:up'; x?: number; y?: number; source: InputSource }
   | { type: 'cursor:scroll'; dx: number; dy: number }
+  | { type: 'volume:set'; level: number; source: InputSource }
   | { type: 'action:trigger'; action: ActionId; source: InputSource; gestureLabel: string; customLabel?: string }
   | { type: 'text:input'; text: string }
   | { type: 'settings:sync'; settings: Partial<AppSettings> }
@@ -169,6 +171,7 @@ export type WsServerMessage =
   | { type: 'pointer:down'; x?: number; y?: number; source: InputSource; senderId: string }
   | { type: 'pointer:up'; x?: number; y?: number; source: InputSource; senderId: string }
   | { type: 'cursor:scroll'; dx: number; dy: number; senderId: string }
+  | { type: 'volume:set'; level: number; source: InputSource; senderId: string }
   | { type: 'action:trigger'; action: ActionId; source: InputSource; gestureLabel: string; customLabel?: string; senderId: string }
   | { type: 'text:input'; text: string; senderId: string }
   | { type: 'settings:sync'; settings: Partial<AppSettings>; senderId: string }
@@ -182,7 +185,8 @@ export const ACTION_CATALOG: ActionDefinition[] = [
   { id: 'middle_click', label: 'Orta Tık', category: 'İmleç ve Tıklama', shortcutHint: 'MMB' },
   { id: 'double_click', label: 'Çift Tık', category: 'İmleç ve Tıklama', shortcutHint: '2× LMB' },
   { id: 'drag_lock', label: 'Sürükle Bırak Kilidi', category: 'İmleç ve Tıklama', shortcutHint: 'Hold' },
-  { id: 'draw_mode', label: 'Çizim / Basılı Tutarak Hareket Modu', category: 'İmleç ve Tıklama', shortcutHint: 'Draw' },
+  { id: 'draw_mode', label: 'Çizim / Taşıma / Basılı Hareket Modu', category: 'İmleç ve Tıklama', shortcutHint: 'Draw' },
+  { id: 'two_hand_mode', label: 'Çift El Modu (Basılı Tut)', category: 'İmleç ve Tıklama', shortcutHint: '2-Hand' },
 
   { id: 'home', label: 'Ana Ekran', category: 'Sistem', shortcutHint: 'Home' },
   { id: 'back', label: 'Geri Dön', category: 'Sistem', shortcutHint: 'Back' },
@@ -235,19 +239,23 @@ export const HAND_GESTURES: GestureMetadata[] = [
   { id: 'closed_fist', label: 'Kapalı Yumruk', description: 'Tüm parmaklar kapalı yumruk pozisyonu' },
   {
     id: 'pinch_click',
-    label: 'Başparmak-İşaret Kıstırma (Tıkla / Basılı Taşı)',
-    description: 'Kısa kıstırıp bırak: Sol Tık · Uzatıp veya kaydırarak tut: Basılı tutarak sürükle / çiz',
+    label: 'Başparmak-İşaret Kıstırma (Sol Tık)',
+    description: 'Başparmak ve işaret parmağını birleştirerek tek Sol Tık yapar',
   },
   {
     id: 'victory',
-    label: 'İki Parmak (Çizim / Basılı Hareket)',
-    description: 'İşaret ve orta parmak açıkken basılı tutarak çizer veya taşır; kapatınca bırakır',
+    label: 'Zafer İşareti (Taşı / Çiz / Kaydır)',
+    description: 'İşaret ve orta parmak açıkken basılı tutarak cisim taşır, çizer veya sola/sağa kaydırır',
   },
   { id: 'thumbs_up', label: 'Başparmak Yukarı', description: 'Sadece başparmak yukarı yönlü açık' },
   { id: 'thumbs_down', label: 'Başparmak Aşağı', description: 'Sadece başparmak aşağı yönlü açık' },
   { id: 'three_fingers', label: 'Üç Parmak', description: 'İşaret, orta ve yüzük parmağı açık' },
   { id: 'four_fingers', label: 'Dört Parmak', description: 'Başparmak hariç dört parmak açık' },
-  { id: 'rock_sign', label: 'Rock İşareti', description: 'İşaret ve serçe parmak açık' },
+  {
+    id: 'rock_sign',
+    label: 'Rock İşareti (Çift El Modu)',
+    description: 'İşaret ve serçe parmak açıkken 2. el komutlarını (Ses, Oynat/Duraklat, Zoom) açar',
+  },
 ];
 
 export const DEFAULT_TOUCH_MAPPINGS: Record<TouchGestureId, ActionId> = {
@@ -274,7 +282,7 @@ export const DEFAULT_HAND_MAPPINGS: Record<HandGestureId, ActionId> = {
   thumbs_down: 'volume_down',
   three_fingers: 'recents',
   four_fingers: 'notifications',
-  rock_sign: 'toggle_laser',
+  rock_sign: 'two_hand_mode',
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {

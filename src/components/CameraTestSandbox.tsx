@@ -7,8 +7,12 @@ import {
   Layers,
   MousePointer2,
   Music,
+  Pause,
+  Play,
   RotateCcw,
   Target,
+  Volume2,
+  ZoomIn,
 } from 'lucide-react';
 import type { CursorState, ExecutedActionEvent } from '../types/control';
 
@@ -169,14 +173,17 @@ function renderObjectIcon(icon: DraggableObject['icon'], className: string) {
 interface CameraTestSandboxProps {
   cursor: CursorState;
   lastActionTick: ExecutedActionEvent | null;
+  volumeLevel?: number;
 }
 
-export function CameraTestSandbox({ cursor, lastActionTick }: CameraTestSandboxProps) {
+export function CameraTestSandbox({ cursor, lastActionTick, volumeLevel = 50 }: CameraTestSandboxProps) {
   const [mode, setMode] = useState<SandboxMode>('auto');
   const [objects, setObjects] = useState<DraggableObject[]>(() => INITIAL_OBJECTS.map((o) => ({ ...o })));
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [strokeCount, setStrokeCount] = useState(0);
   const [ripples, setRipples] = useState<ClickRipple[]>([]);
+  const [zoomScale, setZoomScale] = useState<number>(1);
+  const [mediaPlaying, setMediaPlaying] = useState<boolean>(false);
 
   const screenRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -388,8 +395,14 @@ export function CameraTestSandbox({ cursor, lastActionTick }: CameraTestSandboxP
           );
         }
       }
+    } else if (lastActionTick.action === 'media_play_pause') {
+      setMediaPlaying((prev) => !prev);
+    } else if (lastActionTick.action === 'zoom_in') {
+      setZoomScale((prev) => Math.min(1.8, Math.round((prev + 0.15) * 100) / 100));
+    } else if (lastActionTick.action === 'zoom_out') {
+      setZoomScale((prev) => Math.max(0.7, Math.round((prev - 0.15) * 100) / 100));
     }
-  }, [lastActionTick, cursor.x, cursor.y]);
+  }, [lastActionTick, cursor.x, cursor.y, cursor.pressed, cursor.dragLocked]);
 
   const handleClearDrawing = () => {
     strokesRef.current = [];
@@ -418,7 +431,7 @@ export function CameraTestSandbox({ cursor, lastActionTick }: CameraTestSandboxP
             Sanal Tablet Test Ekranı
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-            Geçici test alanı · Cisimleri kıstırıp taşıyabilir veya iki parmakla çizebilirsin
+            Geçici test alanı · Kıstırma: Tıkla · Zafer: Taşı/Çiz · Rock + 2. El: Ses, Oynat, Zoom
           </p>
         </div>
 
@@ -498,7 +511,7 @@ export function CameraTestSandbox({ cursor, lastActionTick }: CameraTestSandboxP
                     width: `${obj.w * 100}%`,
                     height: `${obj.h * 100}%`,
                     zIndex: obj.z,
-                    transform: `translate(-50%, -50%) scale(${isHeld ? 1.06 : 1})`,
+                    transform: `translate(-50%, -50%) scale(${(isHeld ? 1.06 : 1) * zoomScale})`,
                   }}
                   className={`absolute rounded-xl border px-2.5 py-2 flex items-center gap-2 transition-[box-shadow,border-color,transform] duration-100 pointer-events-none ${
                     tone.surface
@@ -577,6 +590,19 @@ export function CameraTestSandbox({ cursor, lastActionTick }: CameraTestSandboxP
         <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
           <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
             X:{Math.round(cursor.x * 100)}% Y:{Math.round(cursor.y * 100)}%
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="inline-flex items-center gap-1 font-mono tabular-nums text-cyan-700 dark:text-cyan-400">
+            <Volume2 className="w-3.5 h-3.5" />%{Math.round(volumeLevel)}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+            {mediaPlaying ? <Play className="w-3 h-3" /> : <Pause className="w-3 h-3" />}
+            {mediaPlaying ? 'Oynuyor' : 'Duraklatıldı'}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="inline-flex items-center gap-1 font-mono tabular-nums text-amber-700 dark:text-amber-400">
+            <ZoomIn className="w-3.5 h-3.5" />%{Math.round(zoomScale * 100)}
           </span>
           <span aria-hidden="true">·</span>
           <span className={isPressed ? 'font-semibold text-emerald-600 dark:text-emerald-400' : ''}>

@@ -45,23 +45,24 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Restore consistent Android debug keystore for in-place updates
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: asafair-debug-keystore-v1
-
-      - name: Restore permanent keystore from secret if configured
+      - name: Verify permanent Android signing keystore
         env:
           KEYSTORE_B64: ${{ secrets.ASAFAIR_KEYSTORE_BASE64 }}
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p resources/android-signing
           if [[ -n "${KEYSTORE_B64}" ]]; then
-            mkdir -p ~/.android
-            echo "${KEYSTORE_B64}" | base64 -d > ~/.android/debug.keystore
+            echo "${KEYSTORE_B64}" | base64 -d > resources/android-signing/asafair-debug.keystore
+            echo "USING_SECRET_KEYSTORE=1" >> "${GITHUB_ENV}"
             echo "Restored permanent Android signing keystore from ASAFAIR_KEYSTORE_BASE64 secret."
+          else
+            echo "USING_SECRET_KEYSTORE=0" >> "${GITHUB_ENV}"
+            test -f resources/android-signing/asafair-debug.keystore
+            echo "Using repository-bundled permanent AsafAir debug keystore."
           fi
+          keytool -list -keystore resources/android-signing/asafair-debug.keystore -storepass android -alias androiddebugkey >/dev/null
+          echo "Signing keystore validated with Java 21 keytool."
 
       - name: Setup Android SDK
         shell: bash
@@ -169,8 +170,18 @@ jobs:
 
           APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
           if [[ -x "${APKSIGNER}" ]]; then
-            "${APKSIGNER}" verify --print-certs release/AsafAir-debug.apk
-            echo "APK signature verified successfully."
+            CERT_INFO=$("${APKSIGNER}" verify --print-certs release/AsafAir-debug.apk)
+            echo "${CERT_INFO}"
+            ACTUAL_SHA256=$(echo "${CERT_INFO}" | awk '/certificate SHA-256 digest:/ {print tolower($NF); exit}')
+            echo "APK signing certificate SHA-256: ${ACTUAL_SHA256}"
+            if [[ "${USING_SECRET_KEYSTORE:-0}" != "1" && -f resources/android-signing/cert-sha256.txt ]]; then
+              EXPECTED_SHA256=$(tr -d '[:space:]' < resources/android-signing/cert-sha256.txt | tr '[:upper:]' '[:lower:]')
+              if [[ "${ACTUAL_SHA256}" != "${EXPECTED_SHA256}" ]]; then
+                echo "ERROR: APK certificate SHA-256 (${ACTUAL_SHA256}) does not match permanent keystore (${EXPECTED_SHA256})!"
+                exit 1
+              fi
+              echo "Confirmed APK signed with permanent AsafAir certificate (${ACTUAL_SHA256:0:8})."
+            fi
           fi
 
           ls -lh release/

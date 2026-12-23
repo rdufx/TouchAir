@@ -22,6 +22,7 @@ import {
   dispatchNativePointerUpBridge,
   dispatchNativeScrollBridge,
   dispatchNativeTextBridge,
+  dispatchNativeVolumeBridge,
   generateRoomCode,
   isAndroidAccessibilityEnabled,
   isAndroidCursorOverlayAttached,
@@ -107,6 +108,7 @@ export default function App() {
   const [recentEvents, setRecentEvents] = useState<ExecutedActionEvent[]>([]);
   const [lastActionTick, setLastActionTick] = useState<ExecutedActionEvent | null>(null);
   const [incomingText, setIncomingText] = useState('');
+  const [volumeLevel, setVolumeLevel] = useState<number>(50);
   const [isNativeAndroid] = useState(() => isAndroidNativeBridgeAvailable());
   const [accessibilityActive, setAccessibilityActive] = useState(() => isAndroidAccessibilityEnabled());
   const [cursorOverlayAttached, setCursorOverlayAttached] = useState(() => isAndroidCursorOverlayAttached());
@@ -292,6 +294,14 @@ export default function App() {
     }
   }, []);
 
+  const applyVolumeLocally = useCallback((level: number, forwardToNative = false) => {
+    const clamped = Math.max(0, Math.min(100, Math.round(level)));
+    setVolumeLevel(clamped);
+    if (forwardToNative) {
+      dispatchNativeVolumeBridge(clamped);
+    }
+  }, []);
+
   const applyPointerStateLocally = useCallback(
     (
       state: 'down' | 'up',
@@ -322,9 +332,9 @@ export default function App() {
       if (state === 'down') {
         const evt: ExecutedActionEvent = {
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          action: 'left_click',
+          action: source === 'touchpad' ? 'draw_mode' : 'drag_lock',
           source,
-          gestureLabel: source === 'touchpad' ? '2 Parmak (Çizim / Basılı Hareket)' : 'Kıstırma (Tut & Taşı)',
+          gestureLabel: source === 'touchpad' ? '2 Parmak (Çizim / Basılı Kaydırma)' : 'Kıstırma / 2 Parmak (Tut & Çek)',
           timestamp: Date.now(),
         };
         setLastActionTick(evt);
@@ -354,6 +364,7 @@ export default function App() {
     onPointerDown: (x, y, source) => applyPointerStateLocally('down', x, y, source, shouldForwardRemoteToNative),
     onPointerUp: (x, y, source) => applyPointerStateLocally('up', x, y, source, shouldForwardRemoteToNative),
     onCursorScroll: (dx, dy) => applyScrollLocally(dx, dy, shouldForwardRemoteToNative),
+    onVolumeSet: (level) => applyVolumeLocally(level, shouldForwardRemoteToNative),
     onRemoteAction: (action, source, gestureLabel, customLabel) =>
       applyActionLocally(action, source, gestureLabel, customLabel, shouldForwardRemoteToNative),
     onTextInput: (text) => {
@@ -394,8 +405,8 @@ export default function App() {
 
   const handleAirCursorMove = useCallback(
     (x: number, y: number, source: InputSource) => {
-      // On Tablet role, camera hand tracking controls the real system cursor directly
-      const forwardNative = role === 'tablet';
+      // On Tablet role OR whenever tablet_camera is active, control the real Android screen directly
+      const forwardNative = role === 'tablet' || source === 'tablet_camera';
       applyCursorAbsoluteLocally(x, y, forwardNative);
       if (role !== 'tablet' && source === 'phone_camera') {
         socket.sendMessage({ type: 'cursor:absolute', x, y, source });
@@ -406,7 +417,7 @@ export default function App() {
 
   const handlePointerStateChange = useCallback(
     (state: 'down' | 'up', x: number | undefined, y: number | undefined, source: InputSource) => {
-      const forwardNative = role === 'tablet';
+      const forwardNative = role === 'tablet' || source === 'tablet_camera';
       applyPointerStateLocally(state, x, y, source, forwardNative);
       if (role !== 'tablet' && source !== 'tablet_camera') {
         socket.sendMessage({
@@ -431,12 +442,24 @@ export default function App() {
     [applyScrollLocally, role, socket]
   );
 
+  const handleVolumeSet = useCallback(
+    (level: number, source: InputSource) => {
+      const clamped = Math.max(0, Math.min(100, Math.round(level)));
+      const forwardNative = role === 'tablet' || source === 'tablet_camera';
+      applyVolumeLocally(clamped, forwardNative);
+      if (role !== 'tablet' && source === 'phone_camera') {
+        socket.sendMessage({ type: 'volume:set', level: clamped, source });
+      }
+    },
+    [applyVolumeLocally, role, socket]
+  );
+
   const handleTriggerAction = useCallback(
     (action: ActionId, source: InputSource, gestureLabel: string) => {
       if (action === 'none') return;
       const customLabel = action === 'custom_shortcut' ? settings.customShortcutLabel : undefined;
-      // On Tablet role, local camera/touchpad actions execute natively on tablet; phone sends to tablet over Tailscale/LAN
-      const forwardNative = role === 'tablet';
+      // On Tablet role or Tablet Modu camera/shortcuts, execute natively on Android; phone sends to tablet over Tailscale/LAN
+      const forwardNative = role === 'tablet' || source === 'tablet_camera' || activeTab === 'tablet';
       applyActionLocally(action, source, gestureLabel, customLabel, forwardNative);
       if (role !== 'tablet' && source !== 'tablet_camera') {
         socket.sendMessage({
@@ -448,7 +471,7 @@ export default function App() {
         });
       }
     },
-    [applyActionLocally, role, settings.customShortcutLabel, socket]
+    [activeTab, applyActionLocally, role, settings.customShortcutLabel, socket]
   );
 
   const handleSendText = useCallback(
@@ -650,7 +673,7 @@ export default function App() {
         </div>
 
         {/* Android APK Accessibility Status / Prompt Banner on Tablet Receiver */}
-        {isNativeAndroid && role === 'tablet' && !accessibilityActive && !accessibilityBannerDismissed && (
+        {isNativeAndroid && (role === 'tablet' || activeTab === 'tablet') && !accessibilityActive && !accessibilityBannerDismissed && (
           <div className="mb-4 rounded-2xl bg-white dark:bg-[#16191F] border border-emerald-500/40 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="text-xs text-slate-700 dark:text-slate-300">
               <span className="font-semibold text-slate-900 dark:text-white">
@@ -678,7 +701,7 @@ export default function App() {
           </div>
         )}
 
-        {isNativeAndroid && role === 'tablet' && accessibilityActive && (
+        {isNativeAndroid && (role === 'tablet' || activeTab === 'tablet') && accessibilityActive && (
           <div className="mb-4 rounded-2xl bg-white dark:bg-[#16191F] border border-emerald-700/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-300">
             <div>
               <span className="font-semibold text-emerald-700 dark:text-emerald-400">
@@ -737,7 +760,7 @@ export default function App() {
             <HandTrackerCamera
               source="phone_camera"
               title="Telefon Kamerası — El Takibi"
-              subtitle="Kısa kıstırma: Sol Tık · Uzatıp veya kaydırarak tutma: Basılı tutarak çiz ve taşı"
+              subtitle="Kıstırma: Sol Tık · Zafer: Taşı / Çiz / Kaydır · Rock: Çift El Modu"
               settings={settings.phoneCamera}
               mappings={settings.phoneHandMappings}
               customShortcutLabel={settings.customShortcutLabel}
@@ -745,9 +768,10 @@ export default function App() {
               onTriggerAction={handleTriggerAction}
               onAirCursorMove={handleAirCursorMove}
               onPointerStateChange={handlePointerStateChange}
+              onVolumeSet={handleVolumeSet}
               onOpenSettings={() => openSettingsSection('phone_camera')}
             />
-            <CameraTestSandbox cursor={cursor} lastActionTick={lastActionTick} />
+            <CameraTestSandbox cursor={cursor} lastActionTick={lastActionTick} volumeLevel={volumeLevel} />
           </div>
         )}
 
@@ -763,6 +787,7 @@ export default function App() {
             onTriggerAction={handleTriggerAction}
             onAirCursorMove={handleAirCursorMove}
             onPointerStateChange={handlePointerStateChange}
+            onVolumeSet={handleVolumeSet}
             onOpenTabletCameraSettings={() => openSettingsSection('tablet_camera')}
           />
         )}

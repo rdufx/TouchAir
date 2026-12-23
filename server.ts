@@ -256,6 +256,22 @@ async function startServer() {
           );
           break;
         }
+        case 'volume:set': {
+          broadcastToRoom(
+            room,
+            {
+              type: 'volume:set',
+              level: Math.round(clampNumber(msg.level, 0, 100)),
+              source:
+                msg.source === 'phone_camera' || msg.source === 'tablet_camera' || msg.source === 'keyboard'
+                  ? msg.source
+                  : 'touchpad',
+              senderId: client.id,
+            },
+            client.id
+          );
+          break;
+        }
         case 'action:trigger': {
           const action = sanitizeLabel(msg.action, 40);
           if (!action) return;

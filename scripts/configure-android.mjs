@@ -9,6 +9,7 @@ const resDir = path.join(appMainDir, 'res');
 const javaSrcRoot = path.join(appMainDir, 'java');
 const variablesGradlePath = path.join(androidRoot, 'variables.gradle');
 const iconSourceRoot = path.resolve(projectRoot, 'resources', 'android-icons');
+const signingSourcePath = path.resolve(projectRoot, 'resources', 'android-signing', 'asafair-debug.keystore');
 
 function findMainActivity(dir) {
   if (!fs.existsSync(dir)) return null;
@@ -48,6 +49,52 @@ function ensureAppVersion() {
   content = content.replace(/versionName\s+"[^"]*"/, `versionName "${safeVersionName}"`);
   fs.writeFileSync(buildGradlePath, content, 'utf8');
   console.log(`Set Android versionName="${safeVersionName}", versionCode=${versionCode} in android/app/build.gradle.`);
+}
+
+function ensureConsistentDebugSigning() {
+  const buildGradlePath = path.join(androidRoot, 'app', 'build.gradle');
+  if (!fs.existsSync(buildGradlePath)) return;
+
+  const envKeystore = process.env.ASAFAIR_KEYSTORE_PATH
+    ? path.resolve(process.env.ASAFAIR_KEYSTORE_PATH)
+    : null;
+  const sourceKeystore = envKeystore && fs.existsSync(envKeystore) ? envKeystore : signingSourcePath;
+
+  if (!fs.existsSync(sourceKeystore)) {
+    throw new Error(
+      `Consistent Android signing keystore not found at ${sourceKeystore}. Cannot guarantee in-place updates.`
+    );
+  }
+
+  const targetKeystore = path.join(androidRoot, 'app', 'asafair-debug.keystore');
+  fs.copyFileSync(sourceKeystore, targetKeystore);
+
+  const storePass = process.env.ASAFAIR_KEYSTORE_PASSWORD || 'android';
+  const keyAlias = process.env.ASAFAIR_KEY_ALIAS || 'androiddebugkey';
+  const keyPass = process.env.ASAFAIR_KEY_PASSWORD || 'android';
+
+  let content = fs.readFileSync(buildGradlePath, 'utf8');
+  if (!content.includes("storeFile file('asafair-debug.keystore')")) {
+    const signingBlock = `    signingConfigs {
+        debug {
+            storeFile file('asafair-debug.keystore')
+            storePassword '${storePass}'
+            keyAlias '${keyAlias}'
+            keyPassword '${keyPass}'
+        }
+    }
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }`;
+
+    if (!/buildTypes\s*\{/.test(content)) {
+      throw new Error('Could not find buildTypes block in android/app/build.gradle.');
+    }
+    content = content.replace(/buildTypes\s*\{/, signingBlock);
+    fs.writeFileSync(buildGradlePath, content, 'utf8');
+  }
+  console.log(`Configured permanent Android signing keystore in android/app/build.gradle (source=${path.relative(projectRoot, sourceKeystore)}).`);
 }
 
 function ensureFileProviderPaths() {
@@ -527,6 +574,7 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private static volatile float pressStartX = 0.5f;
     private static volatile float pressStartY = 0.5f;
     private static volatile boolean peerConnected = false;
+    private static volatile boolean selfControlActive = false;
     private static volatile long clickPulseStartMs = 0L;
     private static volatile float clickPulseX = 0.5f;
     private static volatile float clickPulseY = 0.5f;
@@ -535,11 +583,11 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
     private static final long CURSOR_IDLE_HIDE_MS = 90000L;
     private static final long CLICK_PULSE_DURATION_MS = 340L;
-    private static final long POINTER_STALE_RELEASE_MS = 15000L;
-    private static final long INITIAL_DOWN_MS = 40L;
-    private static final long MOVE_SEGMENT_MS = 48L;
-    private static final long HOLD_SEGMENT_MS = 85L;
-    private static final long RELEASE_SEGMENT_MS = 24L;
+    private static final long POINTER_STALE_RELEASE_MS = 18000L;
+    private static final long INITIAL_DOWN_MS = 24L;
+    private static final long MIN_MOVE_SEGMENT_MS = 22L;
+    private static final long MAX_MOVE_SEGMENT_MS = 46L;
+    private static final long RELEASE_SEGMENT_MS = 18L;
 
     // Scroll delta accumulator so 60Hz touchpad scroll frames become smooth system swipes
     private static final Object scrollLock = new Object();
@@ -547,26 +595,24 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private static double pendingScrollY = 0;
     private static boolean scrollScheduled = false;
 
-    // Multi-point curve buffer so fast Samsung Notes strokes & 3D rotations stay silky smooth
-    private static final Object dragPathLock = new Object();
-    private static final List<float[]> pendingDragPoints = new ArrayList<>();
     private static volatile int desiredTouchGeneration = 0;
 
     private WindowManager overlayWindowManager;
     private FullScreenCursorView cursorView;
     private boolean overlayAttached = false;
 
-    // Real-time continuous touch-drag gesture state (Android 8.0+ / API 26+ StrokeDescription.continueStroke)
+    // Event-driven continuous touch-drag gesture state (Android 8.0+ / API 26+ StrokeDescription.continueStroke)
+    // Keeps finger cleanly held down with ZERO dummy stationary strokes and ZERO restart click-spam.
     private GestureDescription.StrokeDescription activeTouchStroke = null;
     private float activeTouchPxX = 0f;
     private float activeTouchPxY = 0f;
-    private boolean touchPumpRunning = false;
+    private boolean touchInFlight = false;
+    private boolean waitingForNextMove = false;
     private boolean pendingRestartTouch = false;
     private int activeTouchGeneration = 0;
-    private int consecutiveCancelCount = 0;
 
     private final Runnable hideCursorRunnable = () -> {
-        if (!peerConnected && !dragLocked && !pointerPressed && cursorView != null) {
+        if (!peerConnected && !selfControlActive && !dragLocked && !pointerPressed && cursorView != null) {
             cursorView.setVisibility(View.INVISIBLE);
         }
     };
@@ -579,29 +625,27 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         }
     };
 
+    private final Runnable wakePumpRunnable = this::pumpNextTouchSegment;
+
     private final GestureResultCallback continuousTouchCallback = new GestureResultCallback() {
         @Override
         public void onCompleted(GestureDescription gestureDescription) {
-            // Dispatched directly on mainHandler (zero extra post lag between continued strokes)
-            consecutiveCancelCount = 0;
+            touchInFlight = false;
             pumpNextTouchSegment();
         }
 
         @Override
         public void onCancelled(GestureDescription gestureDescription) {
+            // NEVER re-dispatch a fresh ACTION_DOWN inside onCancelled (that causes click spam).
+            // Cleanly reset stroke state; next genuine user pointerDown starts fresh.
             activeTouchStroke = null;
-            touchPumpRunning = false;
-            if (pointerPressed && consecutiveCancelCount < 4) {
-                consecutiveCancelCount++;
-                pendingRestartTouch = false;
-                mainHandler.postDelayed(() -> {
-                    if (pointerPressed && !touchPumpRunning) {
-                        startContinuousTouchOnMain();
-                    }
-                }, 45L);
-            } else if (pendingRestartTouch && pointerPressed) {
+            touchInFlight = false;
+            waitingForNextMove = false;
+            if (pendingRestartTouch && pointerPressed) {
                 pendingRestartTouch = false;
                 startContinuousTouchOnMain();
+            } else {
+                pendingRestartTouch = false;
             }
         }
     };
@@ -806,6 +850,30 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         }
     }
 
+    public static void setSelfControlActive(boolean active) {
+        selfControlActive = active;
+        final TouchAirAccessibilityService svc = instance;
+        if (svc != null) {
+            mainHandler.post(() -> {
+                if (active) {
+                    mainHandler.removeCallbacks(svc.hideCursorRunnable);
+                    if (!svc.overlayAttached) {
+                        svc.attachCursorOverlay();
+                    }
+                    svc.showCursorOnMain(false);
+                } else {
+                    if (pointerPressed || dragLocked) {
+                        pointerPressed = false;
+                        dragLocked = false;
+                        svc.finishContinuousTouchOnMain();
+                    } else {
+                        svc.scheduleIdleHide();
+                    }
+                }
+            });
+        }
+    }
+
     public static void setPeerConnected(boolean connected) {
         peerConnected = connected;
         final TouchAirAccessibilityService svc = instance;
@@ -818,12 +886,14 @@ public class TouchAirAccessibilityService extends AccessibilityService {
                     }
                     svc.showCursorOnMain(true);
                 } else {
-                    // Safely release any active pinch hold if controller disconnects
-                    if (pointerPressed) {
+                    // Safely release any active press/drag hold if controller disconnects
+                    if (!selfControlActive && (pointerPressed || dragLocked)) {
                         pointerPressed = false;
-                        mainHandler.removeCallbacks(svc.stalePointerReleaseRunnable);
+                        dragLocked = false;
+                        svc.finishContinuousTouchOnMain();
+                    } else {
+                        svc.scheduleIdleHide();
                     }
-                    svc.scheduleIdleHide();
                 }
             });
         }
@@ -936,7 +1006,7 @@ public class TouchAirAccessibilityService extends AccessibilityService {
 
     private void scheduleIdleHide() {
         mainHandler.removeCallbacks(hideCursorRunnable);
-        if (!peerConnected && !dragLocked && !pointerPressed) {
+        if (!peerConnected && !selfControlActive && !dragLocked && !pointerPressed) {
             mainHandler.postDelayed(hideCursorRunnable, CURSOR_IDLE_HIDE_MS);
         }
     }
@@ -1016,11 +1086,15 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         if (pointerPressed) {
             mainHandler.removeCallbacks(stalePointerReleaseRunnable);
             mainHandler.postDelayed(stalePointerReleaseRunnable, POINTER_STALE_RELEASE_MS);
+            if (waitingForNextMove && !touchInFlight && activeTouchStroke != null) {
+                mainHandler.removeCallbacks(wakePumpRunnable);
+                mainHandler.post(wakePumpRunnable);
+            }
         }
         FullScreenCursorView view = cursorView;
         if (overlayAttached && view != null && view.getVisibility() == View.VISIBLE) {
             view.postInvalidate();
-            if (!peerConnected && !dragLocked && !pointerPressed) {
+            if (!peerConnected && !selfControlActive && !dragLocked && !pointerPressed) {
                 mainHandler.removeCallbacks(hideCursorRunnable);
                 mainHandler.postDelayed(hideCursorRunnable, CURSOR_IDLE_HIDE_MS);
             }
@@ -1029,20 +1103,9 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         }
     }
 
-    private static void enqueueDragPointIfPressed(float normX, float normY) {
-        if (!pointerPressed) return;
-        synchronized (dragPathLock) {
-            if (pendingDragPoints.size() >= 48) {
-                pendingDragPoints.remove(0);
-            }
-            pendingDragPoints.add(new float[]{normX, normY});
-        }
-    }
-
     public static void updateCursor(float normX, float normY) {
         cursorX = Math.max(0.005f, Math.min(0.995f, normX));
         cursorY = Math.max(0.005f, Math.min(0.995f, normY));
-        enqueueDragPointIfPressed(cursorX, cursorY);
         final TouchAirAccessibilityService svc = instance;
         if (svc != null) {
             svc.notifyCursorMovedFast();
@@ -1052,7 +1115,6 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     public static void moveCursorDelta(double dx, double dy) {
         cursorX = (float) Math.max(0.005, Math.min(0.995, cursorX + dx / 520.0));
         cursorY = (float) Math.max(0.005, Math.min(0.995, cursorY + dy / 360.0));
-        enqueueDragPointIfPressed(cursorX, cursorY);
         final TouchAirAccessibilityService svc = instance;
         if (svc != null) {
             svc.notifyCursorMovedFast();
@@ -1061,15 +1123,20 @@ public class TouchAirAccessibilityService extends AccessibilityService {
 
     /**
      * Begins a real, continuously held finger press at the exact dark-green cursor tip.
-     * While held, moving the cursor draws smooth curves (Samsung Notes) or rotates/drags objects in real time.
+     * While held, moving the cursor drags items, swipes screens left/right, or draws smooth strokes in real time.
      */
     public static void pointerDown(float normX, float normY) {
         if (normX >= 0f && normX <= 1f && normY >= 0f && normY <= 1f) {
             cursorX = Math.max(0.005f, Math.min(0.995f, normX));
             cursorY = Math.max(0.005f, Math.min(0.995f, normY));
         }
-        synchronized (dragPathLock) {
-            pendingDragPoints.clear();
+        // Ignore duplicate pointerDown while finger is already pressed so we never break an active drag
+        if (pointerPressed) {
+            final TouchAirAccessibilityService svc = instance;
+            if (svc != null) {
+                svc.notifyCursorMovedFast();
+            }
+            return;
         }
         desiredTouchGeneration++;
         pointerPressed = true;
@@ -1089,7 +1156,6 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         if (normX >= 0f && normX <= 1f && normY >= 0f && normY <= 1f) {
             cursorX = Math.max(0.005f, Math.min(0.995f, normX));
             cursorY = Math.max(0.005f, Math.min(0.995f, normY));
-            enqueueDragPointIfPressed(cursorX, cursorY);
         }
         if (!pointerPressed) return;
         pointerPressed = false;
@@ -1103,19 +1169,24 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private void startContinuousTouchOnMain() {
         mainHandler.removeCallbacks(stalePointerReleaseRunnable);
         mainHandler.postDelayed(stalePointerReleaseRunnable, POINTER_STALE_RELEASE_MS);
-        showCursorOnMain(true);
+        // Show cursor with active press halo (no click-pulse spam)
+        showCursorOnMain(false);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            if (touchPumpRunning && activeTouchStroke != null) {
+            if (activeTouchStroke != null) {
                 if (activeTouchGeneration == desiredTouchGeneration) {
                     return;
                 }
-                // A brand-new stroke started while previous stroke was still lifting; finish old & restart cleanly
+                // A brand-new stroke started while previous stroke was still open; lift old first
                 pendingRestartTouch = true;
+                if (waitingForNextMove && !touchInFlight) {
+                    pumpNextTouchSegment();
+                }
                 return;
             }
             activeTouchGeneration = desiredTouchGeneration;
             pendingRestartTouch = false;
+            waitingForNextMove = false;
             float[] pt = resolveCursorScreenPx(cursorX, cursorY);
             activeTouchPxX = pt[0];
             activeTouchPxY = pt[1];
@@ -1124,27 +1195,26 @@ public class TouchAirAccessibilityService extends AccessibilityService {
             downPath.moveTo(activeTouchPxX, activeTouchPxY);
             try {
                 activeTouchStroke = new GestureDescription.StrokeDescription(downPath, 0, INITIAL_DOWN_MS, true);
-                touchPumpRunning = true;
+                touchInFlight = true;
                 GestureDescription.Builder builder = new GestureDescription.Builder();
                 builder.addStroke(activeTouchStroke);
                 boolean dispatched = dispatchGesture(builder.build(), continuousTouchCallback, mainHandler);
                 if (!dispatched) {
                     activeTouchStroke = null;
-                    touchPumpRunning = false;
+                    touchInFlight = false;
                 }
             } catch (Exception ignored) {
                 activeTouchStroke = null;
-                touchPumpRunning = false;
+                touchInFlight = false;
             }
         }
     }
 
     private void pumpNextTouchSegment() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activeTouchStroke == null) {
-            touchPumpRunning = false;
-            activeTouchStroke = null;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activeTouchStroke == null || touchInFlight) {
             return;
         }
+        waitingForNextMove = false;
 
         // If a brand-new pointerDown superseded this stroke, cleanly lift old touch first then start fresh
         if (pendingRestartTouch || (pointerPressed && activeTouchGeneration != desiredTouchGeneration)) {
@@ -1152,131 +1222,119 @@ public class TouchAirAccessibilityService extends AccessibilityService {
             liftPath.moveTo(activeTouchPxX, activeTouchPxY);
             try {
                 GestureDescription.StrokeDescription liftStroke =
-                    activeTouchStroke.continueStroke(liftPath, 0, 16L, false);
+                    activeTouchStroke.continueStroke(liftPath, 0, 14L, false);
                 activeTouchStroke = null;
-                touchPumpRunning = false;
+                touchInFlight = false;
                 pendingRestartTouch = false;
                 GestureDescription.Builder b = new GestureDescription.Builder();
                 b.addStroke(liftStroke);
                 dispatchGesture(b.build(), null, mainHandler);
             } catch (Exception ignored) {
                 activeTouchStroke = null;
-                touchPumpRunning = false;
+                touchInFlight = false;
                 pendingRestartTouch = false;
             }
             if (pointerPressed) {
                 mainHandler.postDelayed(() -> {
-                    if (pointerPressed && !touchPumpRunning) {
+                    if (pointerPressed && activeTouchStroke == null && !touchInFlight) {
                         startContinuousTouchOnMain();
                     }
-                }, 24L);
+                }, 20L);
             }
             return;
         }
 
-        List<float[]> batch;
-        synchronized (dragPathLock) {
-            if (pendingDragPoints.isEmpty()) {
-                batch = null;
-            } else {
-                batch = new ArrayList<>(pendingDragPoints);
-                pendingDragPoints.clear();
-            }
-        }
-
-        Path segPath = new Path();
-        segPath.moveTo(activeTouchPxX, activeTouchPxY);
-        boolean moved = false;
-
-        if (batch != null && !batch.isEmpty()) {
-            int maxPts = 12;
-            int step = Math.max(1, batch.size() / maxPts);
-            for (int i = 0; i < batch.size(); i += step) {
-                float[] normPt = batch.get(i);
-                float[] pxPt = resolveCursorScreenPx(normPt[0], normPt[1]);
-                float dist = (float) Math.hypot(pxPt[0] - activeTouchPxX, pxPt[1] - activeTouchPxY);
-                if (dist >= 1.0f) {
-                    segPath.lineTo(pxPt[0], pxPt[1]);
-                    activeTouchPxX = pxPt[0];
-                    activeTouchPxY = pxPt[1];
-                    moved = true;
-                }
-            }
-        }
-
         float[] target = resolveCursorScreenPx(cursorX, cursorY);
-        float finalDist = (float) Math.hypot(target[0] - activeTouchPxX, target[1] - activeTouchPxY);
-        if (finalDist >= 1.0f) {
-            segPath.lineTo(target[0], target[1]);
-            activeTouchPxX = target[0];
-            activeTouchPxY = target[1];
-            moved = true;
-        }
+        float dx = target[0] - activeTouchPxX;
+        float dy = target[1] - activeTouchPxY;
+        float dist = (float) Math.hypot(dx, dy);
 
-        boolean keepHolding = pointerPressed;
-        try {
-            if (keepHolding) {
-                long segDuration = moved ? MOVE_SEGMENT_MS : HOLD_SEGMENT_MS;
-                activeTouchStroke = activeTouchStroke.continueStroke(segPath, 0, segDuration, true);
-                GestureDescription.Builder builder = new GestureDescription.Builder();
-                builder.addStroke(activeTouchStroke);
-                boolean ok = dispatchGesture(builder.build(), continuousTouchCallback, mainHandler);
-                if (!ok) {
-                    activeTouchStroke = null;
-                    touchPumpRunning = false;
-                    if (pointerPressed && consecutiveCancelCount < 4) {
-                        consecutiveCancelCount++;
-                        mainHandler.postDelayed(() -> {
-                            if (pointerPressed && !touchPumpRunning) {
-                                startContinuousTouchOnMain();
-                            }
-                        }, 45L);
-                    }
-                }
-            } else {
+        // 1) User released pointer -> emit final ACTION_UP cleanly along final movement vector (preserves swipe fling!)
+        if (!pointerPressed) {
+            Path releasePath = new Path();
+            releasePath.moveTo(activeTouchPxX, activeTouchPxY);
+            if (dist >= 1.5f) {
+                releasePath.lineTo(target[0], target[1]);
+                activeTouchPxX = target[0];
+                activeTouchPxY = target[1];
+            }
+            try {
                 GestureDescription.StrokeDescription releaseStroke =
-                    activeTouchStroke.continueStroke(segPath, 0, RELEASE_SEGMENT_MS, false);
+                    activeTouchStroke.continueStroke(releasePath, 0, RELEASE_SEGMENT_MS, false);
                 activeTouchStroke = null;
-                touchPumpRunning = false;
+                touchInFlight = false;
                 pendingRestartTouch = false;
                 GestureDescription.Builder builder = new GestureDescription.Builder();
                 builder.addStroke(releaseStroke);
                 dispatchGesture(builder.build(), null, mainHandler);
-                if (cursorView != null) {
-                    cursorView.postInvalidateOnAnimation();
-                }
-                scheduleIdleHide();
+            } catch (Exception ignored) {
+                activeTouchStroke = null;
+                touchInFlight = false;
+                pendingRestartTouch = false;
+            }
+            if (cursorView != null) {
+                cursorView.postInvalidateOnAnimation();
+            }
+            scheduleIdleHide();
+            return;
+        }
+
+        // 2) User is holding stationary -> keep emulated finger pressed down cleanly WITHOUT spamming zero-length strokes!
+        if (dist < 1.5f) {
+            waitingForNextMove = true;
+            return;
+        }
+
+        // 3) User moved cursor while holding -> dispatch one clean straight continueStroke preserving exact start continuity
+        //    and crisp horizontal/vertical swipe velocity for ViewPager, launchers, gallery, and Samsung Notes.
+        Path segPath = new Path();
+        segPath.moveTo(activeTouchPxX, activeTouchPxY);
+        segPath.lineTo(target[0], target[1]);
+        activeTouchPxX = target[0];
+        activeTouchPxY = target[1];
+
+        // Snappy duration proportional to segment length so fast left/right sweeps register as genuine Android swipes
+        long segDuration = Math.max(MIN_MOVE_SEGMENT_MS, Math.min(MAX_MOVE_SEGMENT_MS, Math.round(18.0 + dist * 0.14)));
+
+        try {
+            activeTouchStroke = activeTouchStroke.continueStroke(segPath, 0, segDuration, true);
+            touchInFlight = true;
+            GestureDescription.Builder builder = new GestureDescription.Builder();
+            builder.addStroke(activeTouchStroke);
+            boolean ok = dispatchGesture(builder.build(), continuousTouchCallback, mainHandler);
+            if (!ok) {
+                activeTouchStroke = null;
+                touchInFlight = false;
+                waitingForNextMove = false;
             }
         } catch (Exception ignored) {
             activeTouchStroke = null;
-            touchPumpRunning = false;
-            pendingRestartTouch = false;
-            if (pointerPressed && consecutiveCancelCount < 4) {
-                consecutiveCancelCount++;
-                mainHandler.postDelayed(() -> {
-                    if (pointerPressed && !touchPumpRunning) {
-                        startContinuousTouchOnMain();
-                    }
-                }, 45L);
-            }
+            touchInFlight = false;
+            waitingForNextMove = false;
         }
     }
 
     private void finishContinuousTouchOnMain() {
         mainHandler.removeCallbacks(stalePointerReleaseRunnable);
+        mainHandler.removeCallbacks(wakePumpRunnable);
         if (cursorView != null) {
             cursorView.postInvalidateOnAnimation();
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            // If the gesture pump is active, its onCompleted immediately dispatches willContinue=false (ACTION_UP).
-            if (!touchPumpRunning) {
-                activeTouchStroke = null;
+            if (activeTouchStroke != null) {
+                if (!touchInFlight) {
+                    // Finger was resting stationary in waitingForNextMove; lift it immediately right now
+                    pumpNextTouchSegment();
+                }
+                // If touchInFlight is true, onCompleted() will immediately see !pointerPressed and dispatch ACTION_UP
+            } else {
+                waitingForNextMove = false;
                 pendingRestartTouch = false;
                 scheduleIdleHide();
             }
         } else {
             // Android 7.0-7.1 fallback (no continueStroke API): perform swipe if moved, else crisp tap
-            performSwipe(pressStartX, pressStartY, cursorX, cursorY, 240);
+            performSwipe(pressStartX, pressStartY, cursorX, cursorY, 220);
             scheduleIdleHide();
         }
     }
@@ -1334,6 +1392,25 @@ public class TouchAirAccessibilityService extends AccessibilityService {
             } catch (Exception ignored) {
             }
         });
+    }
+
+    private static volatile int lastAppliedVolumeIndex = -1;
+
+    public static void setVolumePercent(Context context, int percent) {
+        if (context == null || percent < 0 || percent > 100) return;
+        try {
+            AudioManager audio = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+            if (audio == null) return;
+            int maxVol = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            if (maxVol <= 0) return;
+            int targetIdx = Math.max(0, Math.min(maxVol, Math.round((percent / 100f) * maxVol)));
+            int currentIdx = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+            if (targetIdx != currentIdx || targetIdx != lastAppliedVolumeIndex) {
+                lastAppliedVolumeIndex = targetIdx;
+                audio.setStreamVolume(AudioManager.STREAM_MUSIC, targetIdx, AudioManager.FLAG_SHOW_UI);
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     public static void executeAction(Context context, String action) {
@@ -1420,7 +1497,7 @@ public class TouchAirAccessibilityService extends AccessibilityService {
                         dragLocked = false;
                         pointerUp(-1f, -1f);
                         svc.showCursorOnMain(true);
-                    } else {
+                    } else if (!pointerPressed) {
                         svc.showCursorOnMain(true);
                         svc.performTapAtCursor(42);
                     }
@@ -1961,6 +2038,9 @@ public class TouchAirLanTransport {
                     break;
                 case "cursor:scroll":
                     TouchAirAccessibilityService.performScrollDelta(msg.optDouble("dx", 0), msg.optDouble("dy", 0));
+                    break;
+                case "volume:set":
+                    TouchAirAccessibilityService.setVolumePercent(appContext, msg.optInt("level", -1));
                     break;
                 case "action:trigger":
                     TouchAirAccessibilityService.executeAction(appContext, msg.optString("action", ""));
@@ -3218,8 +3298,11 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.util.Base64;
+import android.view.View;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 import com.getcapacitor.BridgeActivity;
@@ -3228,9 +3311,55 @@ import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
     private static final int REQ_POST_NOTIFICATIONS = 9012;
+    private static final long BG_CAMERA_TICK_MS = 45L;
     private TouchAirLanTransport lanTransport;
     private AsafAirUpdater apkUpdater;
     private volatile boolean backgroundKeepAlive = true;
+    private volatile boolean cameraTrackingActive = false;
+    private volatile boolean activityInBackground = false;
+    private int bgVisibilityReassertCounter = 0;
+
+    private final Handler bgTickHandler = new Handler(Looper.getMainLooper());
+    private final Runnable keepWebViewAliveRunnable = () -> keepWebViewRunningInBackground();
+    private final Runnable bgCameraTickRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!activityInBackground || (!cameraTrackingActive && !AsafAirBackgroundService.isCameraActive())) {
+                return;
+            }
+            WebView webView = bridge != null ? bridge.getWebView() : null;
+            if (webView != null) {
+                bgVisibilityReassertCounter++;
+                if (bgVisibilityReassertCounter >= 40) {
+                    bgVisibilityReassertCounter = 0;
+                    keepWebViewRunningInBackground();
+                }
+                try {
+                    webView.evaluateJavascript("window.__asafAirBgTick && window.__asafAirBgTick();", null);
+                } catch (Exception ignored) {
+                }
+            }
+            bgTickHandler.postDelayed(this, BG_CAMERA_TICK_MS);
+        }
+    };
+
+    private void keepWebViewRunningInBackground() {
+        if (this.bridge == null || this.bridge.getWebView() == null) return;
+        try {
+            WebView webView = this.bridge.getWebView();
+            webView.dispatchWindowVisibilityChanged(View.VISIBLE);
+            webView.onResume();
+            webView.resumeTimers();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void startBackgroundCameraLoopIfNeeded() {
+        if (!activityInBackground) return;
+        if (!cameraTrackingActive && !AsafAirBackgroundService.isCameraActive()) return;
+        bgTickHandler.removeCallbacks(bgCameraTickRunnable);
+        bgTickHandler.postDelayed(bgCameraTickRunnable, BG_CAMERA_TICK_MS);
+    }
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -3262,6 +3391,7 @@ public class MainActivity extends BridgeActivity {
 
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView webView = this.bridge.getWebView();
+            webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
             webView.addJavascriptInterface(new TouchAirJsBridge(), "TouchAirAndroid");
         }
     }
@@ -3269,6 +3399,9 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onResume() {
         super.onResume();
+        activityInBackground = false;
+        bgTickHandler.removeCallbacks(keepWebViewAliveRunnable);
+        bgTickHandler.removeCallbacks(bgCameraTickRunnable);
         // Re-check and attach the dark green system-wide cursor if user returned from Accessibility / Overlay settings
         TouchAirAccessibilityService.ensureOverlayAttached();
     }
@@ -3277,15 +3410,48 @@ public class MainActivity extends BridgeActivity {
     public void onPause() {
         super.onPause();
         // Keep WebView JS timers & camera MediaPipe hand tracking active when running in background
-        if (backgroundKeepAlive && this.bridge != null && this.bridge.getWebView() != null) {
-            WebView webView = this.bridge.getWebView();
-            webView.onResume();
-            webView.resumeTimers();
+        if (backgroundKeepAlive || cameraTrackingActive || AsafAirBackgroundService.isCameraActive()) {
+            activityInBackground = true;
+            keepWebViewRunningInBackground();
+            bgTickHandler.postDelayed(keepWebViewAliveRunnable, 120L);
+            startBackgroundCameraLoopIfNeeded();
         }
     }
 
     @Override
+    public void onStop() {
+        super.onStop();
+        // CRITICAL for Android tablet self-control: prevent Activity.onStop() View.GONE from freezing <video> & MediaPipe
+        if (backgroundKeepAlive || cameraTrackingActive || AsafAirBackgroundService.isCameraActive()) {
+            activityInBackground = true;
+            keepWebViewRunningInBackground();
+            bgTickHandler.postDelayed(keepWebViewAliveRunnable, 120L);
+            bgTickHandler.postDelayed(keepWebViewAliveRunnable, 450L);
+            startBackgroundCameraLoopIfNeeded();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override
+    public void onBackPressed() {
+        // When camera self-control or tablet receiver is running, pressing Back minimizes smoothly instead of killing the camera!
+        if (cameraTrackingActive || AsafAirBackgroundService.isCameraActive() || backgroundKeepAlive) {
+            WebView webView = this.bridge != null ? this.bridge.getWebView() : null;
+            if (webView == null || !webView.canGoBack()) {
+                moveTaskToBack(true);
+                return;
+            }
+        }
+        super.onBackPressed();
+    }
+
+    @Override
     public void onDestroy() {
+        activityInBackground = false;
+        cameraTrackingActive = false;
+        bgTickHandler.removeCallbacks(keepWebViewAliveRunnable);
+        bgTickHandler.removeCallbacks(bgCameraTickRunnable);
+        TouchAirAccessibilityService.setSelfControlActive(false);
         if (lanTransport != null) {
             lanTransport.shutdown();
         }
@@ -3394,6 +3560,11 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public void onVolumeSet(int percent) {
+            TouchAirAccessibilityService.setVolumePercent(getApplicationContext(), percent);
+        }
+
+        @JavascriptInterface
         public void onTextInput(String text) {
             TouchAirAccessibilityService.performTextInput(getApplicationContext(), text);
         }
@@ -3462,13 +3633,48 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void startBackgroundService(boolean withCamera) {
             backgroundKeepAlive = true;
+            if (withCamera) {
+                cameraTrackingActive = true;
+                TouchAirAccessibilityService.setSelfControlActive(true);
+            }
             ensureNotificationPermissionIfNeeded();
             AsafAirBackgroundService.start(getApplicationContext(), withCamera);
+            if (withCamera && activityInBackground) {
+                runOnUiThread(() -> {
+                    keepWebViewRunningInBackground();
+                    startBackgroundCameraLoopIfNeeded();
+                });
+            }
+        }
+
+        @JavascriptInterface
+        public void setCameraActive(boolean active) {
+            cameraTrackingActive = active;
+            TouchAirAccessibilityService.setSelfControlActive(active);
+            if (active) {
+                backgroundKeepAlive = true;
+                ensureNotificationPermissionIfNeeded();
+                AsafAirBackgroundService.start(getApplicationContext(), true);
+                if (activityInBackground) {
+                    runOnUiThread(() -> {
+                        keepWebViewRunningInBackground();
+                        startBackgroundCameraLoopIfNeeded();
+                    });
+                }
+            } else {
+                bgTickHandler.removeCallbacks(bgCameraTickRunnable);
+                if (AsafAirBackgroundService.isRunning()) {
+                    AsafAirBackgroundService.start(getApplicationContext(), false);
+                }
+            }
         }
 
         @JavascriptInterface
         public void stopBackgroundService() {
             backgroundKeepAlive = false;
+            cameraTrackingActive = false;
+            bgTickHandler.removeCallbacks(bgCameraTickRunnable);
+            TouchAirAccessibilityService.setSelfControlActive(false);
             AsafAirBackgroundService.stop(getApplicationContext());
         }
 
@@ -3709,6 +3915,7 @@ function verifyGeneratedJavaFiles() {
 
 ensureVariablesGradle();
 ensureAppVersion();
+ensureConsistentDebugSigning();
 ensureFileProviderPaths();
 installAndroidIcons();
 writeAccessibilityResources();

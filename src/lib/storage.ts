@@ -36,6 +36,7 @@ interface TouchAirAndroidBridge {
   onPointerDown?: (x: number, y: number) => void;
   onPointerUp?: (x: number, y: number) => void;
   onScrollDelta?: (dx: number, dy: number) => void;
+  onVolumeSet?: (percent: number) => void;
   onTextInput?: (text: string) => void;
   isAccessibilityEnabled?: () => boolean;
   isCursorOverlayAttached?: () => boolean;
@@ -55,6 +56,7 @@ interface TouchAirAndroidBridge {
   discoverLanHosts?: (extraTargetsCsv?: string) => void;
   startBackgroundService?: (withCamera: boolean) => void;
   stopBackgroundService?: () => void;
+  setCameraActive?: (active: boolean) => void;
   isBackgroundServiceRunning?: () => boolean;
   setBackgroundKeepAlive?: (enabled: boolean) => void;
 }
@@ -233,6 +235,19 @@ export function stopAndroidBackgroundService(): void {
     const bridge = getAndroidBridge();
     if (bridge && typeof bridge.stopBackgroundService === 'function') {
       bridge.stopBackgroundService();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function setAndroidCameraActive(active: boolean): void {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.setCameraActive === 'function') {
+      bridge.setCameraActive(active);
+    } else if (active && bridge && typeof bridge.startBackgroundService === 'function') {
+      bridge.startBackgroundService(true);
     }
   } catch {
     // ignore
@@ -425,6 +440,12 @@ export function loadSettings(): AppSettings {
     if (tabletHandMappings.victory === 'screenshot') {
       tabletHandMappings.victory = 'draw_mode';
     }
+    if (phoneHandMappings.rock_sign === 'toggle_laser') {
+      phoneHandMappings.rock_sign = 'two_hand_mode';
+    }
+    if (tabletHandMappings.rock_sign === 'toggle_laser') {
+      tabletHandMappings.rock_sign = 'two_hand_mode';
+    }
 
     return {
       ...DEFAULT_SETTINGS,
@@ -543,6 +564,18 @@ export function dispatchNativeScrollBridge(dx: number, dy: number): void {
     const bridge = getAndroidBridge();
     if (bridge && typeof bridge.onScrollDelta === 'function') {
       bridge.onScrollDelta(dx, dy);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function dispatchNativeVolumeBridge(percent: number): void {
+  try {
+    const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.onVolumeSet === 'function') {
+      bridge.onVolumeSet(clamped);
     }
   } catch {
     // ignore

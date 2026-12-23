@@ -42,6 +42,7 @@ interface UsePairingSocketOptions {
   onPointerDown?: (x: number | undefined, y: number | undefined, source: InputSource) => void;
   onPointerUp?: (x: number | undefined, y: number | undefined, source: InputSource) => void;
   onCursorScroll?: (dx: number, dy: number) => void;
+  onVolumeSet?: (level: number, source: InputSource) => void;
   onRemoteAction?: (action: ActionId, source: InputSource, gestureLabel: string, customLabel?: string) => void;
   onTextInput?: (text: string) => void;
   onSettingsSync?: (settings: Partial<AppSettings>) => void;
@@ -143,6 +144,9 @@ export function usePairingSocket(options: UsePairingSocketOptions) {
         break;
       case 'cursor:scroll':
         callbacksRef.current.onCursorScroll?.(data.dx, data.dy);
+        break;
+      case 'volume:set':
+        callbacksRef.current.onVolumeSet?.(data.level, data.source);
         break;
       case 'action:trigger':
         callbacksRef.current.onRemoteAction?.(data.action, data.source, data.gestureLabel, data.customLabel);

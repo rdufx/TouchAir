@@ -35,6 +35,7 @@ interface TabletWorkspaceProps {
     y: number | undefined,
     source: InputSource
   ) => void;
+  onVolumeSet?: (level: number, source: InputSource) => void;
   onOpenTabletCameraSettings: () => void;
 }
 
@@ -55,6 +56,7 @@ export function TabletWorkspace({
   onTriggerAction,
   onAirCursorMove,
   onPointerStateChange,
+  onVolumeSet,
   onOpenTabletCameraSettings,
 }: TabletWorkspaceProps) {
   const effectiveTabletMappings = settings.syncCameraMappings
@@ -197,7 +199,7 @@ export function TabletWorkspace({
         <HandTrackerCamera
           source="tablet_camera"
           title="Kontrol Edilen Cihaz Kamerası (Tablet)"
-          subtitle="Doğrudan tablet kamerası üzerinden el hareketleriyle komut çalıştırın"
+          subtitle="Kıstırma: Sol Tık · Zafer: Taşı/Çiz · Rock: Çift El Modu (Ses, Oynat, Zoom)"
           settings={settings.tabletCamera}
           mappings={effectiveTabletMappings}
           customShortcutLabel={settings.customShortcutLabel}
@@ -205,6 +207,7 @@ export function TabletWorkspace({
           onTriggerAction={onTriggerAction}
           onAirCursorMove={onAirCursorMove}
           onPointerStateChange={onPointerStateChange}
+          onVolumeSet={onVolumeSet}
           onOpenSettings={onOpenTabletCameraSettings}
         />
       </div>
