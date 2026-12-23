@@ -6,6 +6,8 @@ import {
   Gauge,
   Hand,
   MousePointer2,
+  Pause,
+  Play,
   RefreshCw,
   Sliders,
   Sparkles,
@@ -61,6 +63,9 @@ const PERFORMANCE_PRESETS: Record<
 
 const PERFORMANCE_ORDER: CameraPerformanceMode[] = ['fast', 'balanced', 'quality'];
 const ZOOM_SENSITIVITY_STEPS = [0.5, 0.8, 1.0, 1.4, 1.8, 2.5];
+const DOUBLE_ROCK_HOLD_MS = 420;
+const DOUBLE_ROCK_COOLDOWN_MS = 900;
+const DOUBLE_ROCK_POST_WAKE_GUARD_MS = 550;
 
 const GESTURE_LABELS: Record<HandGestureId | 'pointing', string> = {
   open_palm: 'Açık Avuç',
@@ -310,6 +315,26 @@ export function HandTrackerCamera({
     lastVolumeSentTs: 0,
   });
 
+  // Double-Rock (BOTH hands making Rock Sign simultaneously) Passive/Standby toggle:
+  // 1st Double-Rock pauses all camera tracking; while paused ONLY a 2nd Double-Rock wakes it back up.
+  const doubleRockRef = useRef<{
+    paused: boolean;
+    holding: boolean;
+    holdStartTs: number;
+    releaseFrames: number;
+    latched: boolean;
+    lastToggleTs: number;
+    postWakeGuardUntilTs: number;
+  }>({
+    paused: false,
+    holding: false,
+    holdStartTs: 0,
+    releaseFrames: 0,
+    latched: false,
+    lastToggleTs: 0,
+    postWakeGuardUntilTs: 0,
+  });
+
   // Deduplication refs to avoid unnecessary React re-renders in the hot video loop
   const uiStateRef = useRef<{
     handDetected: boolean;
@@ -322,6 +347,8 @@ export function HandTrackerCamera({
     secondaryDetected: boolean;
     secondaryMode: SecondaryHandMode;
     secondaryVolume: number | null;
+    cameraPaused: boolean;
+    doubleRockHolding: boolean;
   }>({
     handDetected: false,
     activeGesture: null,
@@ -333,6 +360,8 @@ export function HandTrackerCamera({
     secondaryDetected: false,
     secondaryMode: 'none',
     secondaryVolume: null,
+    cameraPaused: false,
+    doubleRockHolding: false,
   });
 
   const settingsRef = useRef(settings);
@@ -359,6 +388,8 @@ export function HandTrackerCamera({
   const [secondaryDetected, setSecondaryDetected] = useState(false);
   const [secondaryMode, setSecondaryMode] = useState<SecondaryHandMode>('none');
   const [secondaryVolume, setSecondaryVolume] = useState<number | null>(null);
+  const [cameraPaused, setCameraPaused] = useState(false);
+  const [doubleRockHolding, setDoubleRockHolding] = useState(false);
   const [lastTriggeredText, setLastTriggeredText] = useState<string | null>(null);
   const [handDetected, setHandDetected] = useState(false);
 
@@ -373,7 +404,9 @@ export function HandTrackerCamera({
       secMode: SecondaryHandMode = 'none',
       secVol: number | null = null,
       isFourFingerZoom = false,
-      ffZoomDir: 'in' | 'out' | 'ready' | null = null
+      ffZoomDir: 'in' | 'out' | 'ready' | null = null,
+      isCameraPaused = false,
+      isDoubleRockHolding = false
     ) => {
       const bucket = Math.round(progress * 20) / 20;
       const volBucket = secVol === null ? null : Math.round(secVol);
@@ -419,6 +452,14 @@ export function HandTrackerCamera({
         prev.secondaryVolume = volBucket;
         setSecondaryVolume(volBucket);
       }
+      if (prev.cameraPaused !== isCameraPaused) {
+        prev.cameraPaused = isCameraPaused;
+        setCameraPaused(isCameraPaused);
+      }
+      if (prev.doubleRockHolding !== isDoubleRockHolding) {
+        prev.doubleRockHolding = isDoubleRockHolding;
+        setDoubleRockHolding(isDoubleRockHolding);
+      }
     },
     []
   );
@@ -463,10 +504,22 @@ export function HandTrackerCamera({
     th.lastSentVolume = -1;
   }, []);
 
+  const resetDoubleRockState = useCallback(() => {
+    const dr = doubleRockRef.current;
+    dr.paused = false;
+    dr.holding = false;
+    dr.holdStartTs = 0;
+    dr.releaseFrames = 0;
+    dr.latched = false;
+    dr.lastToggleTs = 0;
+    dr.postWakeGuardUntilTs = 0;
+  }, []);
+
   const stopCamera = useCallback(() => {
     releaseActiveDrawIfNeeded(false);
     resetFourFingerZoomState();
     resetTwoHandState();
+    resetDoubleRockState();
     setAndroidCameraActive(false);
     const win = window as unknown as { __asafAirBgTick?: () => void };
     delete win.__asafAirBgTick;
@@ -500,8 +553,8 @@ export function HandTrackerCamera({
     drawStateRef.current.lostHandSinceTs = 0;
     smoothedCursorRef.current = null;
     primaryWristRef.current = null;
-    syncUiIfChanged(false, null, 0, false, false, false, 'none', null, false, null);
-  }, [releaseActiveDrawIfNeeded, resetFourFingerZoomState, resetTwoHandState, syncUiIfChanged]);
+    syncUiIfChanged(false, null, 0, false, false, false, 'none', null, false, null, false, false);
+  }, [releaseActiveDrawIfNeeded, resetDoubleRockState, resetFourFingerZoomState, resetTwoHandState, syncUiIfChanged]);
 
   const perfMode: CameraPerformanceMode = settings.performanceMode ?? 'fast';
   const preset = PERFORMANCE_PRESETS[perfMode] ?? PERFORMANCE_PRESETS.fast;
@@ -705,6 +758,7 @@ export function HandTrackerCamera({
           const cfg = settingsRef.current;
           const th = twoHandRef.current;
           const ffz = fourFingerZoomRef.current;
+          const dr = doubleRockRef.current;
           const pc = pinchClickRef.current;
           const ds = drawStateRef.current;
 
@@ -712,14 +766,149 @@ export function HandTrackerCamera({
             ctx.clearRect(0, 0, canvas.width, canvas.height);
           }
 
-          if (result.landmarks && result.landmarks.length > 0) {
+          const landmarks = result.landmarks ?? [];
+
+          // =========================================================================
+          // DOUBLE-ROCK (🤘🤘 BOTH HANDS) PASSIVE / WAKE TOGGLE (HIGHEST PRIORITY)
+          // When passive, ONLY a second Double-Rock wakes the camera back up!
+          // =========================================================================
+          const bothHandsRock =
+            landmarks.length >= 2 &&
+            isHandMakingRockSign(landmarks[0], dr.holding) &&
+            isHandMakingRockSign(landmarks[1], dr.holding);
+
+          const drawStandbySkeletons = (hands: NormalizedLandmark[][], strokeColor: string, tipColor: string, width = 2) => {
+            if (!shouldDrawSkeleton || !canvas || !ctx || hands.length === 0) return;
+            const w = canvas.width;
+            const h = canvas.height;
+            ctx.save();
+            if (cfg.mirror) {
+              ctx.translate(w, 0);
+              ctx.scale(-1, 1);
+            }
+            for (let i = 0; i < hands.length; i++) {
+              drawHandSkeleton(ctx, hands[i], w, h, strokeColor, width, tipColor);
+            }
+            ctx.restore();
+          };
+
+          if (bothHandsRock) {
+            // Immediately cancel any active single-hand or two-hand action when both hands form Rock
+            releaseActiveDrawIfNeeded(false);
+            resetTwoHandState();
+            resetFourFingerZoomState();
+            pc.engaged = false;
+            pc.triggered = false;
+            pc.confirmFrames = 0;
+            pc.releaseFrames = 0;
+            holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
+
+            dr.releaseFrames = 0;
+            if (!dr.holding) {
+              dr.holding = true;
+              dr.holdStartTs = now;
+            }
+
+            const pct = dr.latched ? 1 : Math.min(1, (now - dr.holdStartTs) / DOUBLE_ROCK_HOLD_MS);
+            if (!dr.latched && pct >= 1 && now - dr.lastToggleTs >= DOUBLE_ROCK_COOLDOWN_MS) {
+              dr.latched = true;
+              dr.lastToggleTs = now;
+              dr.paused = !dr.paused;
+              if (!dr.paused) {
+                dr.postWakeGuardUntilTs = now + DOUBLE_ROCK_POST_WAKE_GUARD_MS;
+                setLastTriggeredText('Çift El Rock → Kamera Aktif');
+              } else {
+                setLastTriggeredText('Çift El Rock → Kamera Pasif (Uyku)');
+              }
+              try {
+                navigator.vibrate?.(dr.paused ? [35, 35, 35] : 50);
+              } catch {
+                // ignore
+              }
+            }
+
+            // Highlight both hands: emerald when waking up, rose/amber when going passive
+            const isWakingVisual = (!dr.latched && dr.paused) || (dr.latched && !dr.paused);
+            drawStandbySkeletons(
+              landmarks,
+              isWakingVisual ? 'rgba(16, 185, 129, 0.95)' : 'rgba(244, 63, 94, 0.95)',
+              isWakingVisual ? '#34D399' : '#FB7185',
+              2.8
+            );
+
+            syncUiIfChanged(true, 'rock_sign', pct, false, false, true, 'none', null, false, null, dr.paused, true);
+            return;
+          }
+
+          // Update Double-Rock release latch with short drop tolerance
+          if (dr.holding || dr.latched) {
+            dr.releaseFrames += 1;
+            if (dr.releaseFrames >= 4) {
+              dr.holding = false;
+              dr.latched = false;
+              dr.holdStartTs = 0;
+              dr.releaseFrames = 0;
+            } else if (dr.latched) {
+              drawStandbySkeletons(
+                landmarks,
+                dr.paused ? 'rgba(148, 163, 184, 0.35)' : 'rgba(16, 185, 129, 0.7)',
+                dr.paused ? '#94A3B8' : '#34D399',
+                2
+              );
+              syncUiIfChanged(
+                landmarks.length > 0,
+                null,
+                0,
+                false,
+                false,
+                landmarks.length >= 2,
+                'none',
+                null,
+                false,
+                null,
+                dr.paused,
+                false
+              );
+              return;
+            }
+          }
+
+          // PASSIVE / STANDBY MODE: Ignore ALL cursor moves, clicks, drags, gestures, and two-hand modes
+          // until a second Double-Rock arrives!
+          if (dr.paused) {
+            drawStandbySkeletons(landmarks, 'rgba(148, 163, 184, 0.35)', '#94A3B8', 1.8);
+            syncUiIfChanged(
+              landmarks.length > 0,
+              null,
+              0,
+              false,
+              false,
+              landmarks.length >= 2,
+              'none',
+              null,
+              false,
+              null,
+              true,
+              false
+            );
+            return;
+          }
+
+          // Brief post-wake guard so lowering one hand slightly before the other never triggers 1-hand Rock mode
+          if (now < dr.postWakeGuardUntilTs && landmarks.some((h) => isHandMakingRockSign(h, true))) {
+            drawStandbySkeletons(landmarks, 'rgba(16, 185, 129, 0.75)', '#34D399', 2);
+            syncUiIfChanged(true, null, 0, false, false, landmarks.length >= 2, 'none', null, false, null, false, false);
+            return;
+          }
+
+          if (landmarks.length > 0) {
             const rockAction = mappingsRef.current.rock_sign;
             const rockIsTwoHandGate = rockAction === 'two_hand_mode';
             const fourFingersAction = mappingsRef.current.four_fingers;
             const fourFingersIsZoomGate = fourFingersAction === 'two_hand_zoom_mode';
 
             const { primary: lm, secondary: secondaryLm } = pickPrimaryAndSecondaryHands(
-              result.landmarks,
+              landmarks,
               rockIsTwoHandGate,
               th.active,
               fourFingersIsZoomGate,
@@ -1336,6 +1525,7 @@ export function HandTrackerCamera({
     preset.height,
     preset.fps,
     releaseActiveDrawIfNeeded,
+    resetDoubleRockState,
     resetFourFingerZoomState,
     resetTwoHandState,
     stopCamera,
@@ -1345,6 +1535,27 @@ export function HandTrackerCamera({
   ]);
 
   const zoomSensitivity = Math.max(0.4, Math.min(2.5, settings.zoomSensitivity ?? 1.0));
+
+  const handleToggleCameraPaused = () => {
+    const dr = doubleRockRef.current;
+    const nextPaused = !dr.paused;
+    dr.paused = nextPaused;
+    dr.holding = false;
+    dr.latched = false;
+    dr.holdStartTs = 0;
+    dr.releaseFrames = 0;
+    dr.lastToggleTs = performance.now();
+    if (nextPaused) {
+      releaseActiveDrawIfNeeded(false);
+      resetTwoHandState();
+      resetFourFingerZoomState();
+      holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
+      setLastTriggeredText('Kamera Pasif (Uyku Modu)');
+    } else {
+      setLastTriggeredText('Kamera Aktif');
+    }
+    syncUiIfChanged(false, null, 0, false, false, false, 'none', null, false, null, nextPaused, false);
+  };
 
   const handleCyclePerformance = () => {
     const idx = PERFORMANCE_ORDER.indexOf(perfMode);
@@ -1461,23 +1672,42 @@ export function HandTrackerCamera({
           </div>
         )}
 
+        {/* Standby / Passive Mode Dimming Veil */}
+        {settings.enabled && loadState === 'ready' && cameraPaused && (
+          <div className="absolute inset-0 bg-slate-950/55 flex flex-col items-center justify-center p-6 text-center pointer-events-none">
+            <div className="w-12 h-12 rounded-2xl bg-rose-500/15 border border-rose-400/40 flex items-center justify-center mb-2.5">
+              <Pause className="w-5 h-5 text-rose-300" />
+            </div>
+            <p className="text-sm font-semibold text-white">Kamera Pasif (Uyku Modu)</p>
+            <p className="text-xs text-slate-300 mt-1 max-w-xs">
+              Diğer tüm komutlar kilitli. Tekrar aktifleştirmek için iki elinizle aynı anda Rock yapın.
+            </p>
+          </div>
+        )}
+
         {/* Active Live HUD overlay (measured contrast scrim) */}
         {settings.enabled && loadState === 'ready' && (
           <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/88 via-black/50 to-transparent p-3.5 flex items-end justify-between gap-3 pointer-events-none">
             <div className="min-w-0">
               <div className="text-[11px] text-slate-300 flex items-center gap-2">
                 <span>
-                  {twoHandActive
-                    ? secondaryDetected
-                      ? '1. Çift El Modu · Rock (2 El Aktif)'
-                      : '1. Çift El Modu · Rock (2. El Bekleniyor)'
-                    : fourFingerZoomActive
-                      ? secondaryDetected
-                        ? '2. Çift El Modu · Zoom (2 El Aktif)'
-                        : '2. Çift El Modu · Zoom (2. El Bekleniyor)'
-                      : handDetected
-                        ? 'Ana El Algılandı'
-                        : 'El Bekleniyor'}
+                  {doubleRockHolding
+                    ? cameraPaused
+                      ? 'Çift El Rock — Uyandırılıyor...'
+                      : 'Çift El Rock — Pasife Alınıyor...'
+                    : cameraPaused
+                      ? 'Pasif Mod (Sadece Çift El Rock)'
+                      : twoHandActive
+                        ? secondaryDetected
+                          ? '1. Çift El Modu · Rock (2 El Aktif)'
+                          : '1. Çift El Modu · Rock (2. El Bekleniyor)'
+                        : fourFingerZoomActive
+                          ? secondaryDetected
+                            ? '2. Çift El Modu · Zoom (2 El Aktif)'
+                            : '2. Çift El Modu · Zoom (2. El Bekleniyor)'
+                          : handDetected
+                            ? 'Ana El Algılandı'
+                            : 'El Bekleniyor'}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>{settings.facingMode === 'user' ? 'Ön Kamera' : 'Arka Kamera'}</span>
@@ -1485,29 +1715,45 @@ export function HandTrackerCamera({
                 <span className="font-mono tabular-nums">{preset.fps} FPS</span>
               </div>
               <div className="text-sm font-semibold text-white truncate mt-0.5">
-                {twoHandActive
-                  ? secondaryDetected
-                    ? secondaryMode === 'volume_caliper' && secondaryVolume !== null
-                      ? `2. El Ses Seviyesi: %${secondaryVolume}`
-                      : SECONDARY_MODE_LABELS[secondaryMode]
-                    : 'Rock İşareti Tutuluyor — 2. Eli Gösterin'
-                  : fourFingerZoomActive
-                    ? secondaryDetected
-                      ? fourFingerZoomDir === 'in'
-                        ? `2. El Zoom — Yakınlaştırılıyor (+) · ${zoomSensitivity.toFixed(1)}×`
-                        : fourFingerZoomDir === 'out'
-                          ? `2. El Zoom — Uzaklaştırılıyor (-) · ${zoomSensitivity.toFixed(1)}×`
-                          : `2. El Zoom — Baş & İşaret Mesafesi · ${zoomSensitivity.toFixed(1)}×`
-                      : '4 Parmak Tutuluyor — 2. Eli Gösterin'
-                    : twoFingerDrawing
-                      ? 'Zafer İşareti — Taşı / Çiz / Kaydır'
-                      : activeGesture === 'pinch_click'
-                        ? 'Kıstırma — Sol Tık'
-                        : activeGesture
-                          ? GESTURE_LABELS[activeGesture]
-                          : 'Kameraya el işareti gösterin'}
+                {doubleRockHolding
+                  ? cameraPaused
+                    ? 'Kamera Aktifleştiriliyor (Çift El Rock)'
+                    : 'Kamera Pasife Alınıyor (Çift El Rock)'
+                  : cameraPaused
+                    ? 'Kamera Pasif — 2. Çift El Rock Bekleniyor'
+                    : twoHandActive
+                      ? secondaryDetected
+                        ? secondaryMode === 'volume_caliper' && secondaryVolume !== null
+                          ? `2. El Ses Seviyesi: %${secondaryVolume}`
+                          : SECONDARY_MODE_LABELS[secondaryMode]
+                        : 'Rock İşareti Tutuluyor — 2. Eli Gösterin'
+                      : fourFingerZoomActive
+                        ? secondaryDetected
+                          ? fourFingerZoomDir === 'in'
+                            ? `2. El Zoom — Yakınlaştırılıyor (+) · ${zoomSensitivity.toFixed(1)}×`
+                            : fourFingerZoomDir === 'out'
+                              ? `2. El Zoom — Uzaklaştırılıyor (-) · ${zoomSensitivity.toFixed(1)}×`
+                              : `2. El Zoom — Baş & İşaret Mesafesi · ${zoomSensitivity.toFixed(1)}×`
+                          : '4 Parmak Tutuluyor — 2. Eli Gösterin'
+                        : twoFingerDrawing
+                          ? 'Zafer İşareti — Taşı / Çiz / Kaydır'
+                          : activeGesture === 'pinch_click'
+                            ? 'Kıstırma — Sol Tık'
+                            : activeGesture
+                              ? GESTURE_LABELS[activeGesture]
+                              : 'Kameraya el işareti gösterin'}
               </div>
-              {twoHandActive ? (
+              {doubleRockHolding ? (
+                <div className={`text-xs truncate ${cameraPaused ? 'text-emerald-300' : 'text-rose-300'}`}>
+                  {cameraPaused
+                    ? 'Kısa süre sabit tutun — normal takip geri açılacak'
+                    : 'Kısa süre sabit tutun — tüm komutlar pasife alınacak'}
+                </div>
+              ) : cameraPaused ? (
+                <div className="text-xs text-rose-300 truncate">
+                  Sadece çift el Rock algılanır · İmleç, tık, çizim ve diğer komutlar kapalı
+                </div>
+              ) : twoHandActive ? (
                 <div className="text-xs text-purple-300 truncate">
                   Baş+İşaret: Ses · Zafer: Oynat/Duraklat · Rock bozulunca tek ele döner
                 </div>
@@ -1543,15 +1789,19 @@ export function HandTrackerCamera({
                     r="18"
                     fill="none"
                     stroke={
-                      twoHandActive
-                        ? secondaryMode === 'volume_caliper'
-                          ? '#06B6D4'
-                          : '#A855F7'
-                        : fourFingerZoomActive
-                          ? '#06B6D4'
-                          : twoFingerDrawing
-                            ? '#10B981'
-                            : '#3B82F6'
+                      doubleRockHolding
+                        ? cameraPaused
+                          ? '#10B981'
+                          : '#F43F5E'
+                        : twoHandActive
+                          ? secondaryMode === 'volume_caliper'
+                            ? '#06B6D4'
+                            : '#A855F7'
+                          : fourFingerZoomActive
+                            ? '#06B6D4'
+                            : twoFingerDrawing
+                              ? '#10B981'
+                              : '#3B82F6'
                     }
                     strokeWidth="4"
                     strokeDasharray={113.1}
@@ -1560,19 +1810,23 @@ export function HandTrackerCamera({
                   />
                 </svg>
                 <span className="absolute text-[10px] font-mono tabular-nums text-white font-semibold">
-                  {twoHandActive
-                    ? secondaryMode === 'volume_caliper' && secondaryVolume !== null
-                      ? `%${secondaryVolume}`
-                      : '2 EL'
-                    : fourFingerZoomActive
-                      ? fourFingerZoomDir === 'in'
-                        ? 'Z+'
-                        : fourFingerZoomDir === 'out'
-                          ? 'Z-'
-                          : 'ZOOM'
-                      : twoFingerDrawing
-                        ? 'TAŞI'
-                        : `${Math.round(holdProgress * 100)}%`}
+                  {doubleRockHolding
+                    ? cameraPaused
+                      ? 'AÇ'
+                      : 'PASİF'
+                    : twoHandActive
+                      ? secondaryMode === 'volume_caliper' && secondaryVolume !== null
+                        ? `%${secondaryVolume}`
+                        : '2 EL'
+                      : fourFingerZoomActive
+                        ? fourFingerZoomDir === 'in'
+                          ? 'Z+'
+                          : fourFingerZoomDir === 'out'
+                            ? 'Z-'
+                            : 'ZOOM'
+                        : twoFingerDrawing
+                          ? 'TAŞI'
+                          : `${Math.round(holdProgress * 100)}%`}
                 </span>
               </div>
             )}
@@ -1652,6 +1906,22 @@ export function HandTrackerCamera({
             <ZoomIn className="w-3.5 h-3.5" />
             Zoom {zoomSensitivity.toFixed(1)}×
           </button>
+
+          {settings.enabled && loadState === 'ready' && (
+            <button
+              type="button"
+              onClick={handleToggleCameraPaused}
+              className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                cameraPaused
+                  ? 'bg-rose-600/15 border-rose-500/50 text-rose-600 dark:text-rose-300 hover:border-rose-400'
+                  : 'bg-white dark:bg-[#1B2029] border-slate-200 dark:border-[#2B313D] text-slate-600 dark:text-slate-300 hover:border-rose-400'
+              }`}
+              title="İki elle Rock yaparak da pasif/aktif arasında geçiş yapabilirsiniz"
+            >
+              {cameraPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+              {cameraPaused ? 'Pasif (Aç)' : 'Pasife Al'}
+            </button>
+          )}
         </div>
 
         {onOpenSettings && (
@@ -1669,6 +1939,11 @@ export function HandTrackerCamera({
       {/* Two-Hand Reference Strip + Quick Gesture Test Strip */}
       <div className="px-4 py-3 border-t border-slate-200 dark:border-[#262B35] space-y-2.5">
         <div className="rounded-xl bg-slate-50 dark:bg-[#12161E] border border-slate-200/80 dark:border-[#242A36] px-3 py-2 text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span className="font-semibold text-rose-600 dark:text-rose-400">
+            İki El Rock:
+          </span>
+          <span>Kamerayı Pasife Al / Aç</span>
+          <span>·</span>
           <span className="font-semibold text-cyan-700 dark:text-cyan-400">
             2. Çift El Modu (Ana El: 4 Parmak):
           </span>
@@ -1677,9 +1952,7 @@ export function HandTrackerCamera({
           <span className="font-semibold text-purple-600 dark:text-purple-400">
             1. Çift El Modu (Ana El: Rock):
           </span>
-          <span>2. El Baş+İşaret → Ses</span>
-          <span>·</span>
-          <span>2. El Zafer → Oynat/Duraklat</span>
+          <span>2. El Baş+İşaret → Ses · Zafer → Oynat/Duraklat</span>
         </div>
 
         <div className="flex items-center justify-between gap-2 text-xs">
