@@ -760,7 +760,7 @@ export default function App() {
             <HandTrackerCamera
               source="phone_camera"
               title="Telefon Kamerası — El Takibi"
-              subtitle="Kıstırma: Sol Tık · Zafer: Taşı / Çiz / Kaydır · Rock: Çift El Modu"
+              subtitle="Kıstırma: Sol Tık · Zafer: Taşı/Çiz + Baş-Orta Zoom · Rock: 2. El (Ses, Oynat)"
               settings={settings.phoneCamera}
               mappings={settings.phoneHandMappings}
               customShortcutLabel={settings.customShortcutLabel}

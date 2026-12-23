@@ -63,7 +63,7 @@ const GESTURE_LABELS: Record<HandGestureId | 'pointing', string> = {
   open_palm: 'Açık Avuç',
   closed_fist: 'Kapalı Yumruk',
   pinch_click: 'Kıstırma (Sol Tık)',
-  victory: 'Zafer İşareti (Taşı / Çiz)',
+  victory: 'Zafer İşareti (Taşı / Çiz / Zoom)',
   thumbs_up: 'Başparmak Yukarı',
   thumbs_down: 'Başparmak Aşağı',
   three_fingers: 'Üç Parmak',
@@ -75,9 +75,7 @@ const GESTURE_LABELS: Record<HandGestureId | 'pointing', string> = {
 const SECONDARY_MODE_LABELS: Record<SecondaryHandMode, string> = {
   volume_caliper: 'Ses Seviyesi (Baş + İşaret Mesafesi)',
   victory_play_pause: 'Zafer → Oynat / Duraklat',
-  fist_zoom_in: 'Yumruk → Yakınlaştır (+)',
-  palm_zoom_out: 'Avuç → Zoomu Geri Al (-)',
-  none: '2. El Hazır (Ses · Zafer · Yumruk · Avuç)',
+  none: '2. El Hazır (Ses · Zafer Oynat/Duraklat)',
 };
 
 const MODEL_ASSET_URL =
@@ -265,6 +263,28 @@ export function HandTrackerCamera({
     startCursorY: 0.5,
   });
 
+  // Primary Hand Victory Thumb–Middle Zoom state machine:
+  // While holding Victory (index + middle open), widening thumb–middle zooms in (+), narrowing zooms out (-)
+  const victoryZoomRef = useRef<{
+    active: boolean;
+    releaseFrames: number;
+    smoothedRatio: number | null;
+    anchorRatio: number;
+    lastHandX: number;
+    lastHandY: number;
+    lastZoomTs: number;
+    lastDir: 'in' | 'out' | null;
+  }>({
+    active: false,
+    releaseFrames: 0,
+    smoothedRatio: null,
+    anchorRatio: 0,
+    lastHandX: 0.5,
+    lastHandY: 0.5,
+    lastZoomTs: 0,
+    lastDir: null,
+  });
+
   // Rock-Sign Gated Two-Hand Mode state machine
   const twoHandRef = useRef<{
     active: boolean;
@@ -274,7 +294,6 @@ export function HandTrackerCamera({
     secConfirmFrames: number;
     playPauseLocked: boolean;
     lastPlayPauseTs: number;
-    lastZoomTs: number;
     smoothedVolume: number | null;
     lastSentVolume: number;
     lastVolumeSentTs: number;
@@ -286,7 +305,6 @@ export function HandTrackerCamera({
     secConfirmFrames: 0,
     playPauseLocked: false,
     lastPlayPauseTs: 0,
-    lastZoomTs: 0,
     smoothedVolume: null,
     lastSentVolume: -1,
     lastVolumeSentTs: 0,
@@ -298,6 +316,7 @@ export function HandTrackerCamera({
     activeGesture: HandGestureId | 'pointing' | null;
     holdBucket: number;
     twoFingerDrawing: boolean;
+    victoryZoomDir: 'in' | 'out' | 'ready' | null;
     twoHandActive: boolean;
     secondaryDetected: boolean;
     secondaryMode: SecondaryHandMode;
@@ -307,6 +326,7 @@ export function HandTrackerCamera({
     activeGesture: null,
     holdBucket: 0,
     twoFingerDrawing: false,
+    victoryZoomDir: null,
     twoHandActive: false,
     secondaryDetected: false,
     secondaryMode: 'none',
@@ -331,6 +351,7 @@ export function HandTrackerCamera({
   const [activeGesture, setActiveGesture] = useState<HandGestureId | 'pointing' | null>(null);
   const [holdProgress, setHoldProgress] = useState<number>(0);
   const [twoFingerDrawing, setTwoFingerDrawing] = useState(false);
+  const [victoryZoomDir, setVictoryZoomDir] = useState<'in' | 'out' | 'ready' | null>(null);
   const [twoHandActive, setTwoHandActive] = useState(false);
   const [secondaryDetected, setSecondaryDetected] = useState(false);
   const [secondaryMode, setSecondaryMode] = useState<SecondaryHandMode>('none');
@@ -347,7 +368,8 @@ export function HandTrackerCamera({
       isTwoHand = false,
       isSecDetected = false,
       secMode: SecondaryHandMode = 'none',
-      secVol: number | null = null
+      secVol: number | null = null,
+      vZoomDir: 'in' | 'out' | 'ready' | null = null
     ) => {
       const bucket = Math.round(progress * 20) / 20;
       const volBucket = secVol === null ? null : Math.round(secVol);
@@ -368,6 +390,10 @@ export function HandTrackerCamera({
       if (prev.twoFingerDrawing !== isTwoFingerDraw) {
         prev.twoFingerDrawing = isTwoFingerDraw;
         setTwoFingerDrawing(isTwoFingerDraw);
+      }
+      if (prev.victoryZoomDir !== vZoomDir) {
+        prev.victoryZoomDir = vZoomDir;
+        setVictoryZoomDir(vZoomDir);
       }
       if (prev.twoHandActive !== isTwoHand) {
         prev.twoHandActive = isTwoHand;
@@ -407,6 +433,15 @@ export function HandTrackerCamera({
     [source]
   );
 
+  const resetVictoryZoomState = useCallback(() => {
+    const vz = victoryZoomRef.current;
+    vz.active = false;
+    vz.releaseFrames = 0;
+    vz.smoothedRatio = null;
+    vz.anchorRatio = 0;
+    vz.lastDir = null;
+  }, []);
+
   const resetTwoHandState = useCallback(() => {
     const th = twoHandRef.current;
     th.active = false;
@@ -421,6 +456,7 @@ export function HandTrackerCamera({
 
   const stopCamera = useCallback(() => {
     releaseActiveDrawIfNeeded(false);
+    resetVictoryZoomState();
     resetTwoHandState();
     setAndroidCameraActive(false);
     const win = window as unknown as { __asafAirBgTick?: () => void };
@@ -455,8 +491,8 @@ export function HandTrackerCamera({
     drawStateRef.current.lostHandSinceTs = 0;
     smoothedCursorRef.current = null;
     primaryWristRef.current = null;
-    syncUiIfChanged(false, null, 0, false, false, false, 'none', null);
-  }, [releaseActiveDrawIfNeeded, resetTwoHandState, syncUiIfChanged]);
+    syncUiIfChanged(false, null, 0, false, false, false, 'none', null, null);
+  }, [releaseActiveDrawIfNeeded, resetTwoHandState, resetVictoryZoomState, syncUiIfChanged]);
 
   const perfMode: CameraPerformanceMode = settings.performanceMode ?? 'fast';
   const preset = PERFORMANCE_PRESETS[perfMode] ?? PERFORMANCE_PRESETS.fast;
@@ -665,7 +701,9 @@ export function HandTrackerCamera({
             const victoryAction = mappingsRef.current.victory;
             const twoFingerIsDrawMode = victoryAction === 'draw_mode' || victoryAction === 'drag_lock';
 
-            const classified = classifyHandLandmarks(lm, pc.engaged, ds.active, th.active);
+            const vz = victoryZoomRef.current;
+
+            const classified = classifyHandLandmarks(lm, pc.engaged, ds.active || vz.active, th.active);
 
             // Evaluate Primary Hand Rock-Sign Gate for Two-Hand Mode
             if (rockIsTwoHandGate) {
@@ -675,8 +713,9 @@ export function HandTrackerCamera({
                   th.confirmFrames += 1;
                   if (th.confirmFrames >= 2) {
                     th.active = true;
-                    // Cleanly disengage any single-hand Victory drag/draw or pending pinch when entering Two-Hand Mode
+                    // Cleanly disengage any single-hand Victory drag/zoom or pending pinch when entering Two-Hand Mode
                     releaseActiveDrawIfNeeded(false);
+                    resetVictoryZoomState();
                     pc.engaged = false;
                     pc.triggered = false;
                     pc.confirmFrames = 0;
@@ -716,14 +755,16 @@ export function HandTrackerCamera({
               // Primary hand skeleton
               const primaryStroke = th.active
                 ? 'rgba(168, 85, 247, 0.95)' // violet when Rock gate active
-                : ds.active
-                  ? 'rgba(16, 185, 129, 0.95)' // emerald when Victory dragging/drawing
-                  : pc.engaged
-                    ? 'rgba(245, 158, 11, 0.92)' // amber when pinching click
-                    : 'rgba(59, 130, 246, 0.85)'; // blue default
-              drawHandSkeleton(ctx, lm, w, h, primaryStroke, th.active || ds.active ? 2.6 : 2, '#F59E0B');
+                : vz.active
+                  ? 'rgba(6, 182, 212, 0.95)' // cyan when Victory thumb-middle Zoom active
+                  : ds.active
+                    ? 'rgba(16, 185, 129, 0.95)' // emerald when Victory dragging/drawing
+                    : pc.engaged
+                      ? 'rgba(245, 158, 11, 0.92)' // amber when pinching click
+                      : 'rgba(59, 130, 246, 0.85)'; // blue default
+              drawHandSkeleton(ctx, lm, w, h, primaryStroke, th.active || ds.active || vz.active ? 2.6 : 2, '#F59E0B');
 
-              // Primary hand visual rings (pinch click or Victory drag/draw)
+              // Primary hand visual overlays (pinch click, Victory drag/draw, or Victory thumb-middle Zoom caliper)
               if (!th.active) {
                 if (classified.isPinching || pc.engaged) {
                   const px = classified.pinchPoint.x * w;
@@ -735,6 +776,24 @@ export function HandTrackerCamera({
                   ctx.arc(px, py, 12, 0, Math.PI * 2);
                   ctx.fill();
                   ctx.stroke();
+                } else if (vz.active && classified.isTwoFingerDraw) {
+                  // Live cyan caliper line between Thumb Tip & Middle Tip during Primary-Hand Victory Zoom
+                  const tx = classified.thumbTip.x * w;
+                  const ty = classified.thumbTip.y * h;
+                  const mx = classified.middleTip.x * w;
+                  const my = classified.middleTip.y * h;
+                  ctx.beginPath();
+                  ctx.strokeStyle = '#22D3EE';
+                  ctx.lineWidth = 3.5;
+                  ctx.moveTo(tx, ty);
+                  ctx.lineTo(mx, my);
+                  ctx.stroke();
+
+                  ctx.beginPath();
+                  ctx.fillStyle = '#06B6D4';
+                  ctx.arc(tx, ty, 6.5, 0, Math.PI * 2);
+                  ctx.arc(mx, my, 6.5, 0, Math.PI * 2);
+                  ctx.fill();
                 } else if (twoFingerIsDrawMode && (classified.isTwoFingerDraw || ds.active)) {
                   const dx = classified.twoFingerPoint.x * w;
                   const dy = classified.twoFingerPoint.y * h;
@@ -755,11 +814,7 @@ export function HandTrackerCamera({
                     ? 'rgba(6, 182, 212, 0.95)'
                     : secClassified.mode === 'victory_play_pause'
                       ? 'rgba(16, 185, 129, 0.95)'
-                      : secClassified.mode === 'fist_zoom_in'
-                        ? 'rgba(245, 158, 11, 0.95)'
-                        : secClassified.mode === 'palm_zoom_out'
-                          ? 'rgba(56, 189, 248, 0.95)'
-                          : 'rgba(148, 163, 184, 0.75)';
+                      : 'rgba(148, 163, 184, 0.75)';
                 drawHandSkeleton(ctx, secondaryLm, w, h, secStroke, 2.5, '#22D3EE');
 
                 // Draw live caliper bar between thumb tip & index tip during volume control
@@ -788,6 +843,7 @@ export function HandTrackerCamera({
 
             // =========================================================================
             // TWO-HAND MODE ACTIVE (Primary Hand holding Rock Sign 🤘)
+            // Secondary Hand: Thumb+Index distance = Volume, Victory = Play/Pause
             // =========================================================================
             if (th.active) {
               if (secClassified) {
@@ -820,7 +876,7 @@ export function HandTrackerCamera({
                     onVolumeSetRef.current?.(roundedVol, source);
                     setLastTriggeredText(`2. El Ses → %${roundedVol}`);
                   }
-                  syncUiIfChanged(true, 'rock_sign', roundedVol / 100, false, true, true, mode, roundedVol);
+                  syncUiIfChanged(true, 'rock_sign', roundedVol / 100, false, true, true, mode, roundedVol, null);
                 } else if (mode === 'victory_play_pause') {
                   const pct = Math.min(1, th.secConfirmFrames / 3);
                   if (th.secConfirmFrames >= 3 && !th.playPauseLocked && now - th.lastPlayPauseTs >= 900) {
@@ -829,31 +885,15 @@ export function HandTrackerCamera({
                     setLastTriggeredText('2. El Zafer → Oynat / Duraklat');
                     onTriggerRef.current('media_play_pause', source, '2. El · Zafer (Oynat/Duraklat)');
                   }
-                  syncUiIfChanged(true, 'rock_sign', pct, false, true, true, mode, th.smoothedVolume);
-                } else if (mode === 'fist_zoom_in') {
-                  const pct = Math.min(1, th.secConfirmFrames / 3);
-                  if (th.secConfirmFrames >= 3 && now - th.lastZoomTs >= 460) {
-                    th.lastZoomTs = now;
-                    setLastTriggeredText('2. El Yumruk → Yakınlaştır (+)');
-                    onTriggerRef.current('zoom_in', source, '2. El · Yumruk (Yakınlaştır)');
-                  }
-                  syncUiIfChanged(true, 'rock_sign', pct, false, true, true, mode, th.smoothedVolume);
-                } else if (mode === 'palm_zoom_out') {
-                  const pct = Math.min(1, th.secConfirmFrames / 3);
-                  if (th.secConfirmFrames >= 3 && now - th.lastZoomTs >= 460) {
-                    th.lastZoomTs = now;
-                    setLastTriggeredText('2. El Avuç → Zoomu Geri Al (-)');
-                    onTriggerRef.current('zoom_out', source, '2. El · Avuç (Zoomu Geri Al)');
-                  }
-                  syncUiIfChanged(true, 'rock_sign', pct, false, true, true, mode, th.smoothedVolume);
+                  syncUiIfChanged(true, 'rock_sign', pct, false, true, true, mode, th.smoothedVolume, null);
                 } else {
-                  syncUiIfChanged(true, 'rock_sign', 1, false, true, true, 'none', th.smoothedVolume);
+                  syncUiIfChanged(true, 'rock_sign', 1, false, true, true, 'none', th.smoothedVolume, null);
                 }
               } else {
                 th.secondaryMode = 'none';
                 th.secConfirmFrames = 0;
                 th.playPauseLocked = false;
-                syncUiIfChanged(true, 'rock_sign', 1, false, true, false, 'none', null);
+                syncUiIfChanged(true, 'rock_sign', 1, false, true, false, 'none', null, null);
               }
               return;
             }
@@ -862,8 +902,10 @@ export function HandTrackerCamera({
             // SINGLE-HAND MODE (Primary Hand Only — active whenever Rock Sign is NOT held)
             // =========================================================================
 
-            // 1. VICTORY (Index + Middle open) -> ALL Dragging, Moving, Drawing, and Left/Right Swiping
-            if (twoFingerIsDrawMode && !pc.engaged && (classified.isTwoFingerDraw || ds.active)) {
+            // 1. VICTORY (Index + Middle open):
+            //    - Moving hand -> Dragging, Moving, Drawing, and Left/Right Swiping
+            //    - Changing Thumb <-> Middle finger distance -> Zoom In (widen) / Zoom Out (narrow)
+            if (twoFingerIsDrawMode && !pc.engaged && (classified.isTwoFingerDraw || ds.active || vz.active)) {
               holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
               pc.confirmFrames = 0;
               pc.releaseFrames = 0;
@@ -872,6 +914,70 @@ export function HandTrackerCamera({
 
               if (classified.isTwoFingerDraw) {
                 ds.releaseFrames = 0;
+                vz.releaseFrames = 0;
+
+                // Smooth Thumb <-> Middle finger normalized distance
+                if (vz.smoothedRatio === null) {
+                  vz.smoothedRatio = classified.thumbMiddleRatio;
+                  vz.anchorRatio = classified.thumbMiddleRatio;
+                  vz.lastHandX = mappedDraw.x;
+                  vz.lastHandY = mappedDraw.y;
+                } else {
+                  vz.smoothedRatio = vz.smoothedRatio + (classified.thumbMiddleRatio - vz.smoothedRatio) * 0.42;
+                }
+                const handStep = Math.hypot(mappedDraw.x - vz.lastHandX, mappedDraw.y - vz.lastHandY);
+                vz.lastHandX = mappedDraw.x;
+                vz.lastHandY = mappedDraw.y;
+                const zoomDelta = vz.smoothedRatio - vz.anchorRatio;
+
+                // While dragging/swiping quickly with thumb resting, gently drift anchor so tilt never triggers false zoom
+                if (!vz.active && handStep > 0.028 && Math.abs(zoomDelta) < 0.16) {
+                  vz.anchorRatio += (vz.smoothedRatio - vz.anchorRatio) * 0.18;
+                }
+
+                // Enter Victory Thumb-Middle Zoom mode when thumb deliberately spreads/closes relative to middle finger
+                if (!vz.active && (Math.abs(zoomDelta) >= 0.16 || vz.smoothedRatio < 0.55)) {
+                  vz.active = true;
+                  releaseActiveDrawIfNeeded(false);
+                  if (zoomDelta >= 0.16 && now - vz.lastZoomTs >= 260) {
+                    vz.lastZoomTs = now;
+                    vz.anchorRatio = vz.smoothedRatio;
+                    vz.lastDir = 'in';
+                    onTriggerRef.current('zoom_in', source, 'Ana El · Zafer Baş-Orta (Yakınlaştır)');
+                    setLastTriggeredText('Zafer Zoom → Yakınlaştır (+)');
+                  } else if (zoomDelta <= -0.16 && now - vz.lastZoomTs >= 260) {
+                    vz.lastZoomTs = now;
+                    vz.anchorRatio = vz.smoothedRatio;
+                    vz.lastDir = 'out';
+                    onTriggerRef.current('zoom_out', source, 'Ana El · Zafer Baş-Orta (Uzaklaştır)');
+                    setLastTriggeredText('Zafer Zoom → Uzaklaştır (-)');
+                  } else {
+                    vz.anchorRatio = vz.smoothedRatio;
+                    vz.lastDir = null;
+                  }
+                }
+
+                if (vz.active) {
+                  const activeDelta = vz.smoothedRatio - vz.anchorRatio;
+                  if (activeDelta >= 0.13 && now - vz.lastZoomTs >= 260) {
+                    vz.lastZoomTs = now;
+                    vz.anchorRatio = vz.smoothedRatio;
+                    vz.lastDir = 'in';
+                    onTriggerRef.current('zoom_in', source, 'Ana El · Zafer Baş-Orta (Yakınlaştır)');
+                    setLastTriggeredText('Zafer Zoom → Yakınlaştır (+)');
+                  } else if (activeDelta <= -0.13 && now - vz.lastZoomTs >= 260) {
+                    vz.lastZoomTs = now;
+                    vz.anchorRatio = vz.smoothedRatio;
+                    vz.lastDir = 'out';
+                    onTriggerRef.current('zoom_out', source, 'Ana El · Zafer Baş-Orta (Uzaklaştır)');
+                    setLastTriggeredText('Zafer Zoom → Uzaklaştır (-)');
+                  }
+                  const zoomMeter = Math.max(0.05, Math.min(1, (vz.smoothedRatio - 0.35) / 1.15));
+                  syncUiIfChanged(true, 'victory', zoomMeter, false, false, false, 'none', null, vz.lastDir ?? 'ready');
+                  return;
+                }
+
+                // Normal Victory drag / draw / left-right swipe
                 if (!ds.active) {
                   ds.confirmFrames += 1;
                   if (ds.confirmFrames >= 2) {
@@ -883,9 +989,9 @@ export function HandTrackerCamera({
                     ds.offsetY = anchor.y - mappedDraw.y;
                     smoothedCursorRef.current = { x: anchor.x, y: anchor.y };
                     onPointerStateRef.current?.('down', anchor.x, anchor.y, source);
-                    syncUiIfChanged(true, 'victory', 1, true, false, false, 'none', null);
+                    syncUiIfChanged(true, 'victory', 1, true, false, false, 'none', null, null);
                   } else {
-                    syncUiIfChanged(true, 'victory', 0.45, false, false, false, 'none', null);
+                    syncUiIfChanged(true, 'victory', 0.45, false, false, false, 'none', null, null);
                   }
                 } else {
                   const targetX = Math.max(0.01, Math.min(0.99, mappedDraw.x + ds.offsetX));
@@ -895,13 +1001,20 @@ export function HandTrackerCamera({
                   const smoothY = prev.y + (targetY - prev.y) * 0.58;
                   smoothedCursorRef.current = { x: smoothX, y: smoothY };
                   onAirCursorRef.current?.(smoothX, smoothY, source);
-                  syncUiIfChanged(true, 'victory', 1, true, false, false, 'none', null);
+                  syncUiIfChanged(true, 'victory', 1, true, false, false, 'none', null, null);
+                }
+              } else if (vz.active) {
+                vz.releaseFrames += 1;
+                if (vz.releaseFrames >= 5) {
+                  resetVictoryZoomState();
+                  syncUiIfChanged(true, null, 0, false, false, false, 'none', null, null);
                 }
               } else if (ds.active) {
                 ds.releaseFrames += 1;
                 if (ds.releaseFrames >= 6) {
                   releaseActiveDrawIfNeeded(true);
-                  syncUiIfChanged(true, null, 0, false, false, false, 'none', null);
+                  resetVictoryZoomState();
+                  syncUiIfChanged(true, null, 0, false, false, false, 'none', null, null);
                 } else {
                   const targetX = Math.max(0.01, Math.min(0.99, mappedDraw.x + ds.offsetX));
                   const targetY = Math.max(0.01, Math.min(0.99, mappedDraw.y + ds.offsetY));
@@ -910,13 +1023,14 @@ export function HandTrackerCamera({
                   const smoothY = prev.y + (targetY - prev.y) * 0.52;
                   smoothedCursorRef.current = { x: smoothX, y: smoothY };
                   onAirCursorRef.current?.(smoothX, smoothY, source);
-                  syncUiIfChanged(true, 'victory', 1, true, false, false, 'none', null);
+                  syncUiIfChanged(true, 'victory', 1, true, false, false, 'none', null, null);
                 }
               }
               return;
             } else {
               ds.confirmFrames = 0;
               ds.releaseFrames = 0;
+              resetVictoryZoomState();
               if (ds.active) {
                 releaseActiveDrawIfNeeded(true);
               }
@@ -1012,6 +1126,7 @@ export function HandTrackerCamera({
             pc.confirmFrames = 0;
             pc.releaseFrames = 0;
             ds.confirmFrames = 0;
+            resetVictoryZoomState();
 
             if (th.active) {
               th.releaseFrames += 1;
@@ -1039,6 +1154,7 @@ export function HandTrackerCamera({
               false,
               false,
               'none',
+              null,
               null
             );
           }
@@ -1170,6 +1286,7 @@ export function HandTrackerCamera({
     preset.fps,
     releaseActiveDrawIfNeeded,
     resetTwoHandState,
+    resetVictoryZoomState,
     stopCamera,
     syncUiIfChanged,
     source,
@@ -1257,7 +1374,7 @@ export function HandTrackerCamera({
             </div>
             <p className="text-sm font-medium text-slate-100">Çift El Destekli Kamera Takibi Hazır</p>
             <p className="text-xs text-slate-400 mt-1 max-w-xs">
-              Tek elde Kıstırma = Tık, Zafer = Taşı/Çiz. Ana elde Rock işareti tutarak 2. eli (Ses, Oynat/Duraklat, Zoom) açın.
+              Ana elde Kıstırma = Tık, Zafer = Taşı/Çiz, Zaferde Baş+Orta Mesafesi = Zoom. Rock işaretiyle 2. eli (Ses, Oynat/Duraklat) açın.
             </p>
           </div>
         )}
@@ -1311,25 +1428,35 @@ export function HandTrackerCamera({
                       ? `2. El Ses Seviyesi: %${secondaryVolume}`
                       : SECONDARY_MODE_LABELS[secondaryMode]
                     : 'Rock İşareti Tutuluyor — 2. Eli Gösterin'
-                  : twoFingerDrawing
-                    ? 'Zafer İşareti — Taşı / Çiz / Kaydır'
-                    : activeGesture === 'pinch_click'
-                      ? 'Kıstırma — Sol Tık'
-                      : activeGesture
-                        ? GESTURE_LABELS[activeGesture]
-                        : 'Kameraya el işareti gösterin'}
+                  : victoryZoomDir
+                    ? victoryZoomDir === 'in'
+                      ? 'Zafer Zoom — Yakınlaştırılıyor (+)'
+                      : victoryZoomDir === 'out'
+                        ? 'Zafer Zoom — Uzaklaştırılıyor (-)'
+                        : 'Zafer Zoom — Baş & Orta Mesafesi'
+                    : twoFingerDrawing
+                      ? 'Zafer İşareti — Taşı / Çiz / Kaydır'
+                      : activeGesture === 'pinch_click'
+                        ? 'Kıstırma — Sol Tık'
+                        : activeGesture
+                          ? GESTURE_LABELS[activeGesture]
+                          : 'Kameraya el işareti gösterin'}
               </div>
               {twoHandActive ? (
                 <div className="text-xs text-purple-300 truncate">
-                  Baş+İşaret: Ses · Zafer: Oynat/Duraklat · Yumruk: Zoom+ · Avuç: Zoom- · Rock bozulunca tek ele döner
+                  Baş+İşaret: Ses · Zafer: Oynat/Duraklat · Rock bozulunca tek ele döner
+                </div>
+              ) : victoryZoomDir ? (
+                <div className="text-xs text-cyan-300 truncate">
+                  Başparmak ile orta parmağı aç: Yakınlaştır (+) · Yaklaştır: Uzaklaştır (-)
                 </div>
               ) : twoFingerDrawing ? (
                 <div className="text-xs text-emerald-300 truncate">
-                  Basılı tutuluyor · Zafer işaretini kapatınca bırakılır
+                  Basılı tutuluyor · Baş+Orta mesafesini değiştirirsen Zoom başlar
                 </div>
               ) : activeGesture === 'pinch_click' ? (
                 <div className="text-xs text-amber-300 truncate">
-                  Tek Sol Tık · Taşımak veya çizmek için Zafer işaretini kullanın
+                  Tek Sol Tık · Taşımak, çizmek veya Zoom için Zafer işaretini kullanın
                 </div>
               ) : (
                 activeMappedAction &&
@@ -1355,9 +1482,11 @@ export function HandTrackerCamera({
                         ? secondaryMode === 'volume_caliper'
                           ? '#06B6D4'
                           : '#A855F7'
-                        : twoFingerDrawing
-                          ? '#10B981'
-                          : '#3B82F6'
+                        : victoryZoomDir
+                          ? '#06B6D4'
+                          : twoFingerDrawing
+                            ? '#10B981'
+                            : '#3B82F6'
                     }
                     strokeWidth="4"
                     strokeDasharray={113.1}
@@ -1370,9 +1499,15 @@ export function HandTrackerCamera({
                     ? secondaryMode === 'volume_caliper' && secondaryVolume !== null
                       ? `%${secondaryVolume}`
                       : '2 EL'
-                    : twoFingerDrawing
-                      ? 'TAŞI'
-                      : `${Math.round(holdProgress * 100)}%`}
+                    : victoryZoomDir
+                      ? victoryZoomDir === 'in'
+                        ? 'Z+'
+                        : victoryZoomDir === 'out'
+                          ? 'Z-'
+                          : 'ZOOM'
+                      : twoFingerDrawing
+                        ? 'TAŞI'
+                        : `${Math.round(holdProgress * 100)}%`}
                 </span>
               </div>
             )}
@@ -1459,16 +1594,17 @@ export function HandTrackerCamera({
       {/* Two-Hand Reference Strip + Quick Gesture Test Strip */}
       <div className="px-4 py-3 border-t border-slate-200 dark:border-[#262B35] space-y-2.5">
         <div className="rounded-xl bg-slate-50 dark:bg-[#12161E] border border-slate-200/80 dark:border-[#242A36] px-3 py-2 text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-3 gap-y-1">
-          <span className="font-semibold text-purple-600 dark:text-purple-400">
-            Çift El Modu (Ana El: Rock İşareti):
+          <span className="font-semibold text-cyan-700 dark:text-cyan-400">
+            Ana El Zoom (Zafer):
           </span>
-          <span>Baş+İşaret Mesafesi → Ses</span>
+          <span>Baş+Orta Mesafesi → Zoom +/-</span>
           <span>·</span>
-          <span>Zafer → Oynat/Duraklat</span>
+          <span className="font-semibold text-purple-600 dark:text-purple-400">
+            Çift El (Ana El: Rock):
+          </span>
+          <span>2. El Baş+İşaret → Ses</span>
           <span>·</span>
-          <span>Yumruk → Zoom +</span>
-          <span>·</span>
-          <span>Avuç → Zoom -</span>
+          <span>2. El Zafer → Oynat/Duraklat</span>
         </div>
 
         <div className="flex items-center justify-between gap-2 text-xs">

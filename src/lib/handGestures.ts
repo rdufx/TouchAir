@@ -38,19 +38,17 @@ export interface HandDetectionResult {
   isTwoFingerDraw: boolean;
   isRockSign: boolean;
   pinchRatio: number;
+  thumbMiddleRatio: number;
+  thumbTip: { x: number; y: number };
   indexTip: { x: number; y: number };
+  middleTip: { x: number; y: number };
   pinchPoint: { x: number; y: number };
   twoFingerPoint: { x: number; y: number };
   palmCenter: { x: number; y: number };
   extendedCount: number;
 }
 
-export type SecondaryHandMode =
-  | 'victory_play_pause'
-  | 'fist_zoom_in'
-  | 'palm_zoom_out'
-  | 'volume_caliper'
-  | 'none';
+export type SecondaryHandMode = 'victory_play_pause' | 'volume_caliper' | 'none';
 
 export interface SecondaryHandDetectionResult {
   mode: SecondaryHandMode;
@@ -143,6 +141,7 @@ export function classifyHandLandmarks(
 
   const palmScale = Math.max(dist2D(wrist, middleMcp), dist2D(indexMcp, pinkyMcp), 0.05);
   const pinchDist = dist2D(thumbTip, indexTip) / palmScale;
+  const thumbMiddleRatio = dist2D(thumbTip, middleTip) / palmScale;
 
   const thumbOpen = isThumbExtended(landmarks);
   const indexOpen = isFingerExtended(landmarks, 5, 6, 8);
@@ -150,7 +149,7 @@ export function classifyHandLandmarks(
   const ringOpen = isFingerExtended(landmarks, 13, 14, 16);
   const pinkyOpen = isFingerExtended(landmarks, 17, 18, 20);
 
-  // Generous hysteresis for smooth continuous Victory (2-finger) drag/draw/left-right swipe
+  // Generous hysteresis for smooth continuous Victory (2-finger) drag/draw/swipe & thumb-middle zoom
   const indexOpenRelaxed = wasTwoFingerDraw ? isFingerExtended(landmarks, 5, 6, 8, 0.96, 1.03) : indexOpen;
   const middleOpenRelaxed = wasTwoFingerDraw ? isFingerExtended(landmarks, 9, 10, 12, 0.96, 1.03) : middleOpen;
   const ringOpenStrict = wasTwoFingerDraw ? isFingerExtended(landmarks, 13, 14, 16, 1.18, 1.32) : ringOpen;
@@ -177,7 +176,7 @@ export function classifyHandLandmarks(
   const isClosedFistPose = !indexOpen && !middleOpen && !ringOpen && !pinkyOpen && !thumbOpen;
   const twoFingerPoseActive = indexOpenRelaxed && middleOpenRelaxed && !ringOpenStrict && !pinkyOpenStrict;
 
-  // Never let thumb crossing trigger pinch while Rock Sign or Victory drag/draw is active
+  // Never let thumb moving toward middle finger falsely trigger pinch while Rock Sign or Victory is active
   const isPinching =
     isRockSign || (wasTwoFingerDraw && twoFingerPoseActive)
       ? false
@@ -200,7 +199,7 @@ export function classifyHandLandmarks(
     gesture = 'pinch_click';
     confidence = Math.min(0.98, 0.78 + Math.max(0, 0.42 - pinchDist) * 0.8);
   }
-  // 3. Victory / Two-finger press-and-hold drag, draw, and left/right swipe
+  // 3. Victory / Two-finger press-and-hold drag, draw, swipe, and thumb-middle zoom
   else if (isTwoFingerDraw) {
     gesture = 'victory';
     confidence = 0.93;
@@ -227,7 +226,7 @@ export function classifyHandLandmarks(
   }
   // 8. Thumbs Up / Thumbs Down (only thumb open, vertical orientation)
   else if (thumbOpen && !indexOpen && !middleOpen && !ringOpen && !pinkyOpen) {
-    const verticalDelta = thumbMcp.y - thumbTip.y; // positive = thumb pointing UP
+    const verticalDelta = thumbMcp.y - thumbTip.y;
     const horizontalDelta = Math.abs(thumbTip.x - thumbMcp.x);
     if (verticalDelta > palmScale * 0.35 && thumbTip.y < thumbIp.y && verticalDelta > horizontalDelta * 0.7) {
       gesture = 'thumbs_up';
@@ -254,7 +253,10 @@ export function classifyHandLandmarks(
     isTwoFingerDraw,
     isRockSign,
     pinchRatio: pinchDist,
+    thumbMiddleRatio,
+    thumbTip: { x: thumbTip.x, y: thumbTip.y },
     indexTip: { x: indexTip.x, y: indexTip.y },
+    middleTip: { x: middleTip.x, y: middleTip.y },
     pinchPoint,
     twoFingerPoint,
     palmCenter,
@@ -265,9 +267,7 @@ export function classifyHandLandmarks(
 /**
  * Classifies the Secondary Hand when Primary Hand is holding the Rock Sign (Two-Hand Mode):
  * - Victory (index + middle open) -> Play / Pause
- * - Open Palm (4-5 fingers open) -> Zoom Out (undo zoom)
- * - Closed Fist (all 4 fingers curled tightly past PIP knuckles) -> Zoom In
- * - Thumb–Index Caliper (index raised/extended or pinching with thumb while middle/ring/pinky curled) -> Volume 0..100%
+ * - Thumb–Index Distance Caliper -> Live Volume Control (0..100%)
  */
 export function classifySecondaryHandLandmarks(
   landmarks: NormalizedLandmark[],
@@ -288,7 +288,6 @@ export function classifySecondaryHandLandmarks(
   const normalizedVol = (thumbIndexRatio - 0.22) / (1.18 - 0.22);
   const volumePercent = Math.max(0, Math.min(100, Math.round(normalizedVol * 100)));
 
-  const thumbOpen = isThumbExtended(landmarks);
   const indexOpen = isFingerExtended(landmarks, 5, 6, 8);
   const middleOpen = isFingerExtended(landmarks, 9, 10, 12);
   const ringOpen = isFingerExtended(landmarks, 13, 14, 16);
@@ -299,10 +298,9 @@ export function classifySecondaryHandLandmarks(
     y: (wrist.y + indexMcp.y + middleMcp.y + pinkyMcp.y) / 4,
   };
 
-  // Check if index tip is folded deeply into palm (true closed fist) vs held forward (pinched 0% volume caliper)
   const indexTipToWrist = dist2D(wrist, indexTip);
   const indexPipToWrist = dist2D(wrist, indexPip);
-  const indexCurledIntoPalm = indexTipToWrist < indexPipToWrist * 1.01;
+  const indexRaisedForward = indexTipToWrist >= indexPipToWrist * 0.96;
 
   let mode: SecondaryHandMode = 'none';
 
@@ -310,35 +308,9 @@ export function classifySecondaryHandLandmarks(
   if (indexOpen && middleOpen && !ringOpen && !pinkyOpen) {
     mode = 'victory_play_pause';
   }
-  // 2. Open Palm (all 4 fingers clearly extended) -> Zoom Out
-  else if (indexOpen && middleOpen && ringOpen && pinkyOpen) {
-    mode = 'palm_zoom_out';
-  }
-  // 3. Closed Fist (all 4 fingers curled tightly inward past PIP knuckles) -> Zoom In
-  else if (
-    !indexOpen &&
-    !middleOpen &&
-    !ringOpen &&
-    !pinkyOpen &&
-    indexCurledIntoPalm &&
-    (!wasVolumeCaliper || thumbIndexRatio < 0.42) &&
-    !thumbOpen
-  ) {
-    mode = 'fist_zoom_in';
-  }
-  // 4. Thumb–Index Distance Caliper -> Live Volume Control (0..100%)
-  // Active when middle/ring/pinky are curled and index is raised or held as a caliper with thumb
-  else if (
-    !middleOpen &&
-    !ringOpen &&
-    !pinkyOpen &&
-    (indexOpen || !indexCurledIntoPalm || thumbIndexRatio >= 0.42 || wasVolumeCaliper)
-  ) {
+  // 2. Thumb–Index Distance Caliper -> Live Volume Control (0..100%)
+  else if (!middleOpen && !ringOpen && !pinkyOpen && (indexOpen || indexRaisedForward || wasVolumeCaliper)) {
     mode = 'volume_caliper';
-  }
-  // Fallback tight fist if thumb slightly sticks out while all 4 fingers are tightly balled into palm
-  else if (!indexOpen && !middleOpen && !ringOpen && !pinkyOpen && indexCurledIntoPalm) {
-    mode = 'fist_zoom_in';
   }
 
   return {

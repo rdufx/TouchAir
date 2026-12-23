@@ -431,7 +431,7 @@ export function CameraTestSandbox({ cursor, lastActionTick, volumeLevel = 50 }: 
             Sanal Tablet Test Ekranı
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-            Geçici test alanı · Kıstırma: Tıkla · Zafer: Taşı/Çiz · Rock + 2. El: Ses, Oynat, Zoom
+            Geçici test alanı · Kıstırma: Tık · Zafer: Taşı/Çiz & Baş-Orta Zoom · Rock + 2. El: Ses, Oynat
           </p>
         </div>
 

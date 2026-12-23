@@ -244,8 +244,8 @@ export const HAND_GESTURES: GestureMetadata[] = [
   },
   {
     id: 'victory',
-    label: 'Zafer İşareti (Taşı / Çiz / Kaydır)',
-    description: 'İşaret ve orta parmak açıkken basılı tutarak cisim taşır, çizer veya sola/sağa kaydırır',
+    label: 'Zafer İşareti (Taşı / Çiz / Zoom)',
+    description: 'İşaret ve orta parmak açıkken taşır/çizer; başparmak–orta parmak mesafesiyle Zoom yapar',
   },
   { id: 'thumbs_up', label: 'Başparmak Yukarı', description: 'Sadece başparmak yukarı yönlü açık' },
   { id: 'thumbs_down', label: 'Başparmak Aşağı', description: 'Sadece başparmak aşağı yönlü açık' },
@@ -254,7 +254,7 @@ export const HAND_GESTURES: GestureMetadata[] = [
   {
     id: 'rock_sign',
     label: 'Rock İşareti (Çift El Modu)',
-    description: 'İşaret ve serçe parmak açıkken 2. el komutlarını (Ses, Oynat/Duraklat, Zoom) açar',
+    description: 'İşaret ve serçe parmak açıkken 2. el komutlarını (Ses, Oynat/Duraklat) açar',
   },
 ];
 
