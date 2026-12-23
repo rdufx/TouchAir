@@ -37,11 +37,9 @@ export interface HandDetectionResult {
   isPinching: boolean;
   isTwoFingerDraw: boolean;
   isRockSign: boolean;
+  isFourFingers: boolean;
   pinchRatio: number;
-  thumbMiddleRatio: number;
-  thumbTip: { x: number; y: number };
   indexTip: { x: number; y: number };
-  middleTip: { x: number; y: number };
   pinchPoint: { x: number; y: number };
   twoFingerPoint: { x: number; y: number };
   palmCenter: { x: number; y: number };
@@ -85,7 +83,7 @@ function isFingerExtended(
   return distTip > distPip * pipFactor && distTip > distMcp * mcpFactor;
 }
 
-function isThumbExtended(landmarks: NormalizedLandmark[]): boolean {
+function isThumbExtended(landmarks: NormalizedLandmark[], spreadFactor = 0.58): boolean {
   const wrist = landmarks[0];
   const indexMcp = landmarks[5];
   const pinkyMcp = landmarks[17];
@@ -99,11 +97,11 @@ function isThumbExtended(landmarks: NormalizedLandmark[]): boolean {
   const ipToWrist = dist2D(thumbIp, wrist);
   const mcpToWrist = dist2D(thumbMcp, wrist);
 
-  return tipToIndexMcp > palmWidth * 0.58 && tipToWrist > ipToWrist * 1.03 && tipToWrist > mcpToWrist * 1.1;
+  return tipToIndexMcp > palmWidth * spreadFactor && tipToWrist > ipToWrist * 1.03 && tipToWrist > mcpToWrist * 1.1;
 }
 
 /**
- * Checks specifically whether a hand is holding the Rock sign (index + pinky up, middle + ring curled)
+ * Checks whether a hand is holding the Rock sign (index + pinky up, middle + ring curled)
  * with generous hold hysteresis so Two-Hand Mode stays rock-solid while active.
  */
 export function isHandMakingRockSign(landmarks: NormalizedLandmark[], wasRockSign = false): boolean {
@@ -123,11 +121,28 @@ export function isHandMakingRockSign(landmarks: NormalizedLandmark[], wasRockSig
   return indexUp && pinkyUp && !middleUp && !ringUp;
 }
 
+/**
+ * Checks whether a hand is holding Four Fingers up (index + middle + ring + pinky extended, thumb tucked)
+ * with hold hysteresis so 4-Finger Two-Hand Zoom Mode stays super steady.
+ */
+export function isHandMakingFourFingers(landmarks: NormalizedLandmark[], wasFourFingers = false): boolean {
+  const pipF = wasFourFingers ? 0.97 : 1.05;
+  const mcpF = wasFourFingers ? 1.05 : 1.15;
+  const indexUp = isFingerExtended(landmarks, 5, 6, 8, pipF, mcpF);
+  const middleUp = isFingerExtended(landmarks, 9, 10, 12, pipF, mcpF);
+  const ringUp = isFingerExtended(landmarks, 13, 14, 16, pipF, mcpF);
+  const pinkyUp = isFingerExtended(landmarks, 17, 18, 20, wasFourFingers ? 0.95 : 1.03, wasFourFingers ? 1.03 : 1.13);
+  const thumbWideOpen = isThumbExtended(landmarks, wasFourFingers ? 0.78 : 0.62);
+
+  return indexUp && middleUp && ringUp && pinkyUp && !thumbWideOpen;
+}
+
 export function classifyHandLandmarks(
   landmarks: NormalizedLandmark[],
   wasPinching = false,
   wasTwoFingerDraw = false,
-  wasRockSign = false
+  wasRockSign = false,
+  wasFourFingers = false
 ): HandDetectionResult {
   const wrist = landmarks[0];
   const thumbTip = landmarks[4];
@@ -141,7 +156,6 @@ export function classifyHandLandmarks(
 
   const palmScale = Math.max(dist2D(wrist, middleMcp), dist2D(indexMcp, pinkyMcp), 0.05);
   const pinchDist = dist2D(thumbTip, indexTip) / palmScale;
-  const thumbMiddleRatio = dist2D(thumbTip, middleTip) / palmScale;
 
   const thumbOpen = isThumbExtended(landmarks);
   const indexOpen = isFingerExtended(landmarks, 5, 6, 8);
@@ -149,7 +163,7 @@ export function classifyHandLandmarks(
   const ringOpen = isFingerExtended(landmarks, 13, 14, 16);
   const pinkyOpen = isFingerExtended(landmarks, 17, 18, 20);
 
-  // Generous hysteresis for smooth continuous Victory (2-finger) drag/draw/swipe & thumb-middle zoom
+  // Generous hysteresis for pure continuous Victory (2-finger) drag/draw/left-right swipe
   const indexOpenRelaxed = wasTwoFingerDraw ? isFingerExtended(landmarks, 5, 6, 8, 0.96, 1.03) : indexOpen;
   const middleOpenRelaxed = wasTwoFingerDraw ? isFingerExtended(landmarks, 9, 10, 12, 0.96, 1.03) : middleOpen;
   const ringOpenStrict = wasTwoFingerDraw ? isFingerExtended(landmarks, 13, 14, 16, 1.18, 1.32) : ringOpen;
@@ -173,46 +187,47 @@ export function classifyHandLandmarks(
   };
 
   const isRockSign = isHandMakingRockSign(landmarks, wasRockSign);
+  const isFourFingers = !isRockSign && isHandMakingFourFingers(landmarks, wasFourFingers);
   const isClosedFistPose = !indexOpen && !middleOpen && !ringOpen && !pinkyOpen && !thumbOpen;
   const twoFingerPoseActive = indexOpenRelaxed && middleOpenRelaxed && !ringOpenStrict && !pinkyOpenStrict;
 
-  // Never let thumb moving toward middle finger falsely trigger pinch while Rock Sign or Victory is active
+  // Never let thumb crossing trigger pinch while Rock Sign, Four Fingers, or Victory draw/drag is active
   const isPinching =
-    isRockSign || (wasTwoFingerDraw && twoFingerPoseActive)
+    isRockSign || isFourFingers || (wasTwoFingerDraw && twoFingerPoseActive)
       ? false
       : wasPinching
         ? pinchDist < 0.48 && !(thumbOpen && indexOpen && middleOpen && ringOpen && pinkyOpen && pinchDist > 0.4)
         : pinchDist < 0.36 && !isClosedFistPose;
 
-  const isTwoFingerDraw = !isRockSign && !isPinching && twoFingerPoseActive;
+  const isTwoFingerDraw = !isRockSign && !isFourFingers && !isPinching && twoFingerPoseActive;
 
   let gesture: HandGestureId | 'pointing' | null = null;
   let confidence = 0.85;
 
-  // 1. Rock Sign (Primary Hand gate for Two-Hand Mode)
+  // 1. Rock Sign (Primary Hand gate for Two-Hand Volume / Play-Pause Mode)
   if (isRockSign) {
     gesture = 'rock_sign';
     confidence = 0.94;
   }
-  // 2. Pinch detection (thumb tip + index tip brought together -> clean Left Click)
+  // 2. Four Fingers (Primary Hand gate for Two-Hand Zoom Mode)
+  else if (isFourFingers) {
+    gesture = 'four_fingers';
+    confidence = 0.93;
+  }
+  // 3. Pinch detection (thumb tip + index tip brought together -> clean Left Click)
   else if (isPinching) {
     gesture = 'pinch_click';
     confidence = Math.min(0.98, 0.78 + Math.max(0, 0.42 - pinchDist) * 0.8);
   }
-  // 3. Victory / Two-finger press-and-hold drag, draw, swipe, and thumb-middle zoom
+  // 4. Victory / Two-finger press-and-hold drag, draw, and left/right swipe
   else if (isTwoFingerDraw) {
     gesture = 'victory';
     confidence = 0.93;
   }
-  // 4. Open Palm (all 5 fingers open)
+  // 5. Open Palm (all 5 fingers open)
   else if (thumbOpen && indexOpen && middleOpen && ringOpen && pinkyOpen) {
     gesture = 'open_palm';
     confidence = 0.94;
-  }
-  // 5. Four Fingers (thumb tucked, 4 fingers up)
-  else if (!thumbOpen && indexOpen && middleOpen && ringOpen && pinkyOpen) {
-    gesture = 'four_fingers';
-    confidence = 0.9;
   }
   // 6. Three Fingers (index + middle + ring)
   else if (indexOpen && middleOpen && ringOpen && !pinkyOpen) {
@@ -252,11 +267,9 @@ export function classifyHandLandmarks(
     isPinching,
     isTwoFingerDraw,
     isRockSign,
+    isFourFingers,
     pinchRatio: pinchDist,
-    thumbMiddleRatio,
-    thumbTip: { x: thumbTip.x, y: thumbTip.y },
     indexTip: { x: indexTip.x, y: indexTip.y },
-    middleTip: { x: middleTip.x, y: middleTip.y },
     pinchPoint,
     twoFingerPoint,
     palmCenter,
@@ -265,9 +278,9 @@ export function classifyHandLandmarks(
 }
 
 /**
- * Classifies the Secondary Hand when Primary Hand is holding the Rock Sign (Two-Hand Mode):
- * - Victory (index + middle open) -> Play / Pause
- * - Thumb–Index Distance Caliper -> Live Volume Control (0..100%)
+ * Classifies the Secondary Hand for Two-Hand Modes:
+ * - Under Primary Hand Rock Sign: Victory -> Play/Pause, Thumb–Index Caliper -> Volume 0..100%
+ * - Under Primary Hand Four Fingers: thumbIndexRatio + thumbTip/indexTip directly drive Zoom (+/-)
  */
 export function classifySecondaryHandLandmarks(
   landmarks: NormalizedLandmark[],

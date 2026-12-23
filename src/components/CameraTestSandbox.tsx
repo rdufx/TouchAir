@@ -174,9 +174,15 @@ interface CameraTestSandboxProps {
   cursor: CursorState;
   lastActionTick: ExecutedActionEvent | null;
   volumeLevel?: number;
+  zoomSensitivity?: number;
 }
 
-export function CameraTestSandbox({ cursor, lastActionTick, volumeLevel = 50 }: CameraTestSandboxProps) {
+export function CameraTestSandbox({
+  cursor,
+  lastActionTick,
+  volumeLevel = 50,
+  zoomSensitivity = 1.0,
+}: CameraTestSandboxProps) {
   const [mode, setMode] = useState<SandboxMode>('auto');
   const [objects, setObjects] = useState<DraggableObject[]>(() => INITIAL_OBJECTS.map((o) => ({ ...o })));
   const [draggedId, setDraggedId] = useState<string | null>(null);
@@ -398,11 +404,13 @@ export function CameraTestSandbox({ cursor, lastActionTick, volumeLevel = 50 }: 
     } else if (lastActionTick.action === 'media_play_pause') {
       setMediaPlaying((prev) => !prev);
     } else if (lastActionTick.action === 'zoom_in') {
-      setZoomScale((prev) => Math.min(1.8, Math.round((prev + 0.15) * 100) / 100));
+      const step = Math.max(0.06, Math.min(0.32, Math.round(0.12 * zoomSensitivity * 100) / 100));
+      setZoomScale((prev) => Math.min(2.0, Math.round((prev + step) * 100) / 100));
     } else if (lastActionTick.action === 'zoom_out') {
-      setZoomScale((prev) => Math.max(0.7, Math.round((prev - 0.15) * 100) / 100));
+      const step = Math.max(0.06, Math.min(0.32, Math.round(0.12 * zoomSensitivity * 100) / 100));
+      setZoomScale((prev) => Math.max(0.6, Math.round((prev - step) * 100) / 100));
     }
-  }, [lastActionTick, cursor.x, cursor.y, cursor.pressed, cursor.dragLocked]);
+  }, [lastActionTick, cursor.x, cursor.y, cursor.pressed, cursor.dragLocked, zoomSensitivity]);
 
   const handleClearDrawing = () => {
     strokesRef.current = [];
@@ -431,7 +439,7 @@ export function CameraTestSandbox({ cursor, lastActionTick, volumeLevel = 50 }: 
             Sanal Tablet Test Ekranı
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-            Geçici test alanı · Kıstırma: Tık · Zafer: Taşı/Çiz & Baş-Orta Zoom · Rock + 2. El: Ses, Oynat
+            Geçici test alanı · Kıstırma: Tık · Zafer: Taşı/Çiz · 4 Parmak + 2. El: Zoom · Rock + 2. El: Ses, Oynat
           </p>
         </div>
 

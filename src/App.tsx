@@ -760,7 +760,7 @@ export default function App() {
             <HandTrackerCamera
               source="phone_camera"
               title="Telefon Kamerası — El Takibi"
-              subtitle="Kıstırma: Sol Tık · Zafer: Taşı/Çiz + Baş-Orta Zoom · Rock: 2. El (Ses, Oynat)"
+              subtitle="Kıstırma: Sol Tık · Zafer: Taşı/Çiz · 4 Parmak + 2. El: Zoom · Rock + 2. El: Ses & Oynat"
               settings={settings.phoneCamera}
               mappings={settings.phoneHandMappings}
               customShortcutLabel={settings.customShortcutLabel}
@@ -771,7 +771,12 @@ export default function App() {
               onVolumeSet={handleVolumeSet}
               onOpenSettings={() => openSettingsSection('phone_camera')}
             />
-            <CameraTestSandbox cursor={cursor} lastActionTick={lastActionTick} volumeLevel={volumeLevel} />
+            <CameraTestSandbox
+              cursor={cursor}
+              lastActionTick={lastActionTick}
+              volumeLevel={volumeLevel}
+              zoomSensitivity={settings.phoneCamera.zoomSensitivity ?? 1.0}
+            />
           </div>
         )}
 

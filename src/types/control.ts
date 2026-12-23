@@ -36,6 +36,7 @@ export type ActionId =
   | 'drag_lock'
   | 'draw_mode'
   | 'two_hand_mode'
+  | 'two_hand_zoom_mode'
   | 'home'
   | 'back'
   | 'recents'
@@ -107,6 +108,7 @@ export interface CameraTrackingSettings {
   confidenceThreshold: number; // 0.45 - 0.9
   holdDurationMs: number; // 200 - 1200
   cooldownMs: number; // 350 - 1800
+  zoomSensitivity: number; // 0.4 - 2.5
 }
 
 export interface AppSettings {
@@ -186,7 +188,8 @@ export const ACTION_CATALOG: ActionDefinition[] = [
   { id: 'double_click', label: 'Çift Tık', category: 'İmleç ve Tıklama', shortcutHint: '2× LMB' },
   { id: 'drag_lock', label: 'Sürükle Bırak Kilidi', category: 'İmleç ve Tıklama', shortcutHint: 'Hold' },
   { id: 'draw_mode', label: 'Çizim / Taşıma / Basılı Hareket Modu', category: 'İmleç ve Tıklama', shortcutHint: 'Draw' },
-  { id: 'two_hand_mode', label: 'Çift El Modu (Basılı Tut)', category: 'İmleç ve Tıklama', shortcutHint: '2-Hand' },
+  { id: 'two_hand_mode', label: 'Çift El Modu (Rock · Ses & Oynat)', category: 'İmleç ve Tıklama', shortcutHint: '2-Hand' },
+  { id: 'two_hand_zoom_mode', label: 'Çift El Zoom Modu (4 Parmak)', category: 'İmleç ve Tıklama', shortcutHint: 'Zoom' },
 
   { id: 'home', label: 'Ana Ekran', category: 'Sistem', shortcutHint: 'Home' },
   { id: 'back', label: 'Geri Dön', category: 'Sistem', shortcutHint: 'Back' },
@@ -244,13 +247,17 @@ export const HAND_GESTURES: GestureMetadata[] = [
   },
   {
     id: 'victory',
-    label: 'Zafer İşareti (Taşı / Çiz / Zoom)',
-    description: 'İşaret ve orta parmak açıkken taşır/çizer; başparmak–orta parmak mesafesiyle Zoom yapar',
+    label: 'Zafer İşareti (Taşı / Çiz / Kaydır)',
+    description: 'İşaret ve orta parmak açıkken basılı tutarak cisim taşır, çizer veya sola/sağa kaydırır',
   },
   { id: 'thumbs_up', label: 'Başparmak Yukarı', description: 'Sadece başparmak yukarı yönlü açık' },
   { id: 'thumbs_down', label: 'Başparmak Aşağı', description: 'Sadece başparmak aşağı yönlü açık' },
   { id: 'three_fingers', label: 'Üç Parmak', description: 'İşaret, orta ve yüzük parmağı açık' },
-  { id: 'four_fingers', label: 'Dört Parmak', description: 'Başparmak hariç dört parmak açık' },
+  {
+    id: 'four_fingers',
+    label: 'Dört Parmak (Çift El Zoom Modu)',
+    description: 'Ana elde 4 parmak açıkken 2. elin başparmak–işaret parmağı mesafesiyle Zoom kontrolü yapar',
+  },
   {
     id: 'rock_sign',
     label: 'Rock İşareti (Çift El Modu)',
@@ -281,7 +288,7 @@ export const DEFAULT_HAND_MAPPINGS: Record<HandGestureId, ActionId> = {
   thumbs_up: 'volume_up',
   thumbs_down: 'volume_down',
   three_fingers: 'recents',
-  four_fingers: 'notifications',
+  four_fingers: 'two_hand_zoom_mode',
   rock_sign: 'two_hand_mode',
 };
 
@@ -306,6 +313,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     confidenceThreshold: 0.65,
     holdDurationMs: 420,
     cooldownMs: 700,
+    zoomSensitivity: 1.0,
   },
   tabletCamera: {
     enabled: false,
@@ -317,6 +325,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     confidenceThreshold: 0.65,
     holdDurationMs: 420,
     cooldownMs: 700,
+    zoomSensitivity: 1.0,
   },
   touchMappings: { ...DEFAULT_TOUCH_MAPPINGS },
   phoneHandMappings: { ...DEFAULT_HAND_MAPPINGS },

@@ -132,7 +132,7 @@ function CameraTuningBlock({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <label className="block">
           <div className="flex items-center justify-between text-xs mb-1.5">
             <span className="text-slate-600 dark:text-slate-300">Algılama Güven Eşiği</span>
@@ -184,6 +184,24 @@ function CameraTuningBlock({
             value={cameraSettings.cooldownMs}
             onChange={(e) => onPatch({ cooldownMs: Number(e.target.value) })}
             className="w-full accent-blue-600 cursor-pointer"
+          />
+        </label>
+
+        <label className="block">
+          <div className="flex items-center justify-between text-xs mb-1.5">
+            <span className="text-slate-600 dark:text-slate-300">Zoom Hassasiyeti (4 Parmak)</span>
+            <span className="font-mono tabular-nums text-cyan-700 dark:text-cyan-400 font-semibold">
+              {(cameraSettings.zoomSensitivity ?? 1.0).toFixed(1)}×
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0.4}
+            max={2.5}
+            step={0.1}
+            value={cameraSettings.zoomSensitivity ?? 1.0}
+            onChange={(e) => onPatch({ zoomSensitivity: Number(e.target.value) })}
+            className="w-full accent-cyan-600 cursor-pointer"
           />
         </label>
       </div>

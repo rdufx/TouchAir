@@ -199,7 +199,7 @@ export function TabletWorkspace({
         <HandTrackerCamera
           source="tablet_camera"
           title="Kontrol Edilen Cihaz Kamerası (Tablet)"
-          subtitle="Kıstırma: Sol Tık · Zafer: Taşı/Çiz + Baş-Orta Zoom · Rock: 2. El (Ses, Oynat)"
+          subtitle="Kıstırma: Sol Tık · Zafer: Taşı/Çiz · 4 Parmak + 2. El: Zoom · Rock + 2. El: Ses & Oynat"
           settings={settings.tabletCamera}
           mappings={effectiveTabletMappings}
           customShortcutLabel={settings.customShortcutLabel}

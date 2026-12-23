@@ -446,6 +446,12 @@ export function loadSettings(): AppSettings {
     if (tabletHandMappings.rock_sign === 'toggle_laser') {
       tabletHandMappings.rock_sign = 'two_hand_mode';
     }
+    if (phoneHandMappings.four_fingers === 'notifications') {
+      phoneHandMappings.four_fingers = 'two_hand_zoom_mode';
+    }
+    if (tabletHandMappings.four_fingers === 'notifications') {
+      tabletHandMappings.four_fingers = 'two_hand_zoom_mode';
+    }
 
     return {
       ...DEFAULT_SETTINGS,
