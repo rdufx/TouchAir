@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   ArrowLeft,
   Bell,
@@ -55,7 +56,7 @@ const SOURCE_LABELS: Record<InputSource, string> = {
   keyboard: 'Klavye',
 };
 
-export function TabletWorkspace({
+export const TabletWorkspace = memo(function TabletWorkspace({
   cursor,
   settings,
   recentEvents,
@@ -241,4 +242,4 @@ export function TabletWorkspace({
       </div>
     </div>
   );
-}
+});

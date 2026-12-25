@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import {
   Calculator,
   Calendar,
@@ -260,7 +260,7 @@ interface AppLauncherPanelProps {
   onLaunchApp: (packageName: string, label: string, aliasKey?: string) => void;
 }
 
-export function AppLauncherPanel({
+export const AppLauncherPanel = memo(function AppLauncherPanel({
   scannedApps,
   scannedAt,
   isScanning,
@@ -494,4 +494,4 @@ export function AppLauncherPanel({
       )}
     </section>
   );
-}
+});

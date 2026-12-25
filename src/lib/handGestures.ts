@@ -156,19 +156,28 @@ export function isHandMakingFourFingers(landmarks: NormalizedLandmark[], wasFour
  * with generous hold hysteresis so the Tablet Auto-Unlock gate stays rock-solid.
  */
 export function isHandMakingShaka(landmarks: NormalizedLandmark[], wasShaka = false): boolean {
-  const thumbUp = isThumbExtended(landmarks, wasShaka ? 0.44 : 0.54);
+  const wrist = landmarks[0];
+  const indexMcp = landmarks[5];
+  const pinkyMcp = landmarks[17];
+  const thumbMcp = landmarks[2];
+  const thumbTip = landmarks[4];
+  const palmWidth = Math.max(dist2D(indexMcp, pinkyMcp), 0.04);
+  const thumbSpread = dist2D(thumbTip, indexMcp) > palmWidth * (wasShaka ? 0.42 : 0.50);
+  const thumbOutFromBase = dist2D(thumbTip, wrist) > dist2D(thumbMcp, wrist) * (wasShaka ? 1.03 : 1.08);
+  const thumbUp = thumbSpread && thumbOutFromBase;
+
   const pinkyUp = wasShaka
-    ? isFingerExtended(landmarks, 17, 18, 20, 0.94, 1.03)
-    : isFingerExtended(landmarks, 17, 18, 20, 1.03, 1.13);
+    ? isFingerExtended(landmarks, 17, 18, 20, 0.93, 1.02)
+    : isFingerExtended(landmarks, 17, 18, 20, 1.02, 1.12);
   const indexUp = wasShaka
-    ? isFingerExtended(landmarks, 5, 6, 8, 1.17, 1.3)
-    : isFingerExtended(landmarks, 5, 6, 8, 1.07, 1.18);
+    ? isFingerExtended(landmarks, 5, 6, 8, 1.18, 1.32)
+    : isFingerExtended(landmarks, 5, 6, 8, 1.08, 1.19);
   const middleUp = wasShaka
-    ? isFingerExtended(landmarks, 9, 10, 12, 1.17, 1.3)
-    : isFingerExtended(landmarks, 9, 10, 12, 1.07, 1.18);
+    ? isFingerExtended(landmarks, 9, 10, 12, 1.18, 1.32)
+    : isFingerExtended(landmarks, 9, 10, 12, 1.08, 1.19);
   const ringUp = wasShaka
-    ? isFingerExtended(landmarks, 13, 14, 16, 1.17, 1.3)
-    : isFingerExtended(landmarks, 13, 14, 16, 1.07, 1.18);
+    ? isFingerExtended(landmarks, 13, 14, 16, 1.18, 1.32)
+    : isFingerExtended(landmarks, 13, 14, 16, 1.08, 1.19);
 
   return thumbUp && pinkyUp && !indexUp && !middleUp && !ringUp;
 }

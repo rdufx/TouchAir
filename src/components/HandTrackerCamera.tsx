@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Camera,
   CameraOff,
@@ -58,7 +58,7 @@ const PERFORMANCE_PRESETS: Record<
   CameraPerformanceMode,
   { width: number; height: number; fps: number; label: string }
 > = {
-  fast: { width: 320, height: 240, fps: 20, label: 'Hızlı (320p)' },
+  fast: { width: 320, height: 240, fps: 30, label: 'Hızlı (320p · 30fps)' },
   balanced: { width: 480, height: 360, fps: 24, label: 'Dengeli (480p)' },
   quality: { width: 640, height: 480, fps: 30, label: 'Yüksek (640p)' },
 };
@@ -89,12 +89,14 @@ const SECONDARY_MODE_LABELS: Record<SecondaryHandMode, string> = {
   none: '2. El Hazır (Ses · Zafer Oynat/Duraklat)',
 };
 
-const MODEL_ASSET_URL =
+const LOCAL_MODEL_ASSET_URL = '/mediapipe/hand_landmarker.task';
+const REMOTE_MODEL_ASSET_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
 // Singleton cached HandLandmarker configured for up to 2 hands (Primary + Rock-gated Secondary)
 let sharedLandmarkerPromise: Promise<import('@mediapipe/tasks-vision').HandLandmarker> | null = null;
 let sharedCpuLandmarkerPromise: Promise<import('@mediapipe/tasks-vision').HandLandmarker> | null = null;
+let resolvedModelAssetUrl: string | null = null;
 
 async function resolveVisionFileset() {
   const vision = await import('@mediapipe/tasks-vision');
@@ -109,30 +111,69 @@ async function resolveVisionFileset() {
   return { vision, filesetResolver };
 }
 
+/**
+ * Velocity-adaptive cursor smoothing (lightweight One-Euro inspired filter):
+ * - Tiny hand micro-jitter gets strong damping (0.20) for pinpoint button clicks
+ * - Fast hand sweeps open up immediately (0.80) for zero sluggish trailing
+ */
+function smoothAdaptiveCursor(
+  prev: { x: number; y: number } | null,
+  target: { x: number; y: number },
+  minAlpha = 0.20,
+  maxAlpha = 0.80
+): { x: number; y: number } {
+  if (!prev) return { x: target.x, y: target.y };
+  const speed = Math.hypot(target.x - prev.x, target.y - prev.y);
+  const t = Math.max(0, Math.min(1, (speed - 0.004) / 0.030));
+  const alpha = minAlpha + (maxAlpha - minAlpha) * t;
+  return {
+    x: prev.x + (target.x - prev.x) * alpha,
+    y: prev.y + (target.y - prev.y) * alpha,
+  };
+}
+
+async function createLandmarkerWithFallback(
+  vision: typeof import('@mediapipe/tasks-vision'),
+  filesetResolver: Awaited<ReturnType<typeof vision.FilesetResolver.forVisionTasks>>,
+  delegate: 'GPU' | 'CPU'
+): Promise<import('@mediapipe/tasks-vision').HandLandmarker> {
+  const baseOpts = {
+    runningMode: 'VIDEO' as const,
+    numHands: 2,
+    minHandDetectionConfidence: 0.55,
+    minHandPresenceConfidence: 0.55,
+    minTrackingConfidence: 0.5,
+  };
+
+  const urls = resolvedModelAssetUrl
+    ? [resolvedModelAssetUrl]
+    : [LOCAL_MODEL_ASSET_URL, REMOTE_MODEL_ASSET_URL];
+
+  let lastErr: unknown;
+  for (const url of urls) {
+    try {
+      const lm = await vision.HandLandmarker.createFromOptions(filesetResolver, {
+        baseOptions: { modelAssetPath: url, delegate },
+        ...baseOpts,
+      });
+      resolvedModelAssetUrl = url;
+      return lm;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
+
 async function getSharedHandLandmarker(): Promise<import('@mediapipe/tasks-vision').HandLandmarker> {
   if (sharedLandmarkerPromise) return sharedLandmarkerPromise;
 
   sharedLandmarkerPromise = (async () => {
     const { vision, filesetResolver } = await resolveVisionFileset();
-
-    const baseOpts = {
-      runningMode: 'VIDEO' as const,
-      numHands: 2,
-      minHandDetectionConfidence: 0.55,
-      minHandPresenceConfidence: 0.55,
-      minTrackingConfidence: 0.5,
-    };
-
     try {
-      return await vision.HandLandmarker.createFromOptions(filesetResolver, {
-        baseOptions: { modelAssetPath: MODEL_ASSET_URL, delegate: 'GPU' },
-        ...baseOpts,
-      });
+      return await createLandmarkerWithFallback(vision, filesetResolver, 'GPU');
     } catch {
-      return await vision.HandLandmarker.createFromOptions(filesetResolver, {
-        baseOptions: { modelAssetPath: MODEL_ASSET_URL, delegate: 'CPU' },
-        ...baseOpts,
-      });
+      return await createLandmarkerWithFallback(vision, filesetResolver, 'CPU');
     }
   })().catch((err) => {
     sharedLandmarkerPromise = null;
@@ -147,14 +188,7 @@ async function getSharedCpuHandLandmarker(): Promise<import('@mediapipe/tasks-vi
 
   sharedCpuLandmarkerPromise = (async () => {
     const { vision, filesetResolver } = await resolveVisionFileset();
-    return await vision.HandLandmarker.createFromOptions(filesetResolver, {
-      baseOptions: { modelAssetPath: MODEL_ASSET_URL, delegate: 'CPU' },
-      runningMode: 'VIDEO' as const,
-      numHands: 2,
-      minHandDetectionConfidence: 0.55,
-      minHandPresenceConfidence: 0.55,
-      minTrackingConfidence: 0.5,
-    });
+    return await createLandmarkerWithFallback(vision, filesetResolver, 'CPU');
   })().catch((err) => {
     sharedCpuLandmarkerPromise = null;
     throw err;
@@ -208,7 +242,7 @@ function drawHandSkeleton(
   ctx.fill();
 }
 
-export function HandTrackerCamera({
+export const HandTrackerCamera = memo(function HandTrackerCamera({
   source,
   title,
   subtitle,
@@ -1105,7 +1139,8 @@ export function HandTrackerCamera({
                 }
               } else if (su.active) {
                 su.releaseFrames += 1;
-                if (su.releaseFrames >= 6) {
+                const maxDropFrames = su.step > 0 ? 14 : 8;
+                if (su.releaseFrames >= maxDropFrames) {
                   resetShakaUnlockState();
                 }
               } else {
@@ -1262,7 +1297,7 @@ export function HandTrackerCamera({
                   su.candidateFrames = 1;
                 }
 
-                if (su.candidateFrames >= 3) {
+                if (su.candidateFrames >= 2) {
                   if (su.step === 0 && shakaSecPose === 'rock') {
                     su.step = 1;
                     try {
@@ -1467,11 +1502,9 @@ export function HandTrackerCamera({
                 } else {
                   const targetX = Math.max(0.01, Math.min(0.99, mappedDraw.x + ds.offsetX));
                   const targetY = Math.max(0.01, Math.min(0.99, mappedDraw.y + ds.offsetY));
-                  const prev = smoothedCursorRef.current ?? { x: targetX, y: targetY };
-                  const smoothX = prev.x + (targetX - prev.x) * 0.58;
-                  const smoothY = prev.y + (targetY - prev.y) * 0.58;
-                  smoothedCursorRef.current = { x: smoothX, y: smoothY };
-                  onAirCursorRef.current?.(smoothX, smoothY, source);
+                  const nextPos = smoothAdaptiveCursor(smoothedCursorRef.current, { x: targetX, y: targetY }, 0.34, 0.86);
+                  smoothedCursorRef.current = nextPos;
+                  onAirCursorRef.current?.(nextPos.x, nextPos.y, source);
                   syncUiIfChanged(true, 'victory', 1, true, false, false, 'none', null, false, null);
                 }
               } else if (ds.active) {
@@ -1482,11 +1515,9 @@ export function HandTrackerCamera({
                 } else {
                   const targetX = Math.max(0.01, Math.min(0.99, mappedDraw.x + ds.offsetX));
                   const targetY = Math.max(0.01, Math.min(0.99, mappedDraw.y + ds.offsetY));
-                  const prev = smoothedCursorRef.current ?? { x: targetX, y: targetY };
-                  const smoothX = prev.x + (targetX - prev.x) * 0.52;
-                  const smoothY = prev.y + (targetY - prev.y) * 0.52;
-                  smoothedCursorRef.current = { x: smoothX, y: smoothY };
-                  onAirCursorRef.current?.(smoothX, smoothY, source);
+                  const nextPos = smoothAdaptiveCursor(smoothedCursorRef.current, { x: targetX, y: targetY }, 0.30, 0.80);
+                  smoothedCursorRef.current = nextPos;
+                  onAirCursorRef.current?.(nextPos.x, nextPos.y, source);
                   syncUiIfChanged(true, 'victory', 1, true, false, false, 'none', null, false, null);
                 }
               }
@@ -1537,15 +1568,13 @@ export function HandTrackerCamera({
               pc.releaseFrames = 0;
             }
 
-            // 3. Air cursor mode when pointing with index finger
+            // 3. Air cursor mode when pointing with index finger (velocity-adaptive anti-jitter filter)
             if (classified.isPointing && cfg.airCursorEnabled) {
               const mapped = mapCameraPointToScreen(classified.indexTip, cfg.mirror);
-              const prev = smoothedCursorRef.current ?? mapped;
-              const smoothX = prev.x + (mapped.x - prev.x) * 0.42;
-              const smoothY = prev.y + (mapped.y - prev.y) * 0.42;
-              smoothedCursorRef.current = { x: smoothX, y: smoothY };
+              const nextPos = smoothAdaptiveCursor(smoothedCursorRef.current, mapped, 0.20, 0.80);
+              smoothedCursorRef.current = nextPos;
 
-              onAirCursorRef.current?.(smoothX, smoothY, source);
+              onAirCursorRef.current?.(nextPos.x, nextPos.y, source);
               holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
               syncUiIfChanged(true, 'pointing', 0, false, false, false, 'none', null, false, null);
             } else if (
@@ -1651,12 +1680,14 @@ export function HandTrackerCamera({
           if (cancelled) return;
           const v = videoRef.current;
           const now = performance.now();
+          // Drop to 8 FPS power-saving scan rate while in Double-Rock Passive/Standby Mode
+          const effectiveIntervalMs = doubleRockRef.current.paused ? 125 : minFrameIntervalMs;
 
-          if (!fromNativeBgTick && now - lastInferenceTs < minFrameIntervalMs) {
+          if (!fromNativeBgTick && now - lastInferenceTs < effectiveIntervalMs) {
             scheduleNext();
             return;
           }
-          if (fromNativeBgTick && now - lastInferenceTs < Math.max(30, minFrameIntervalMs - 5)) {
+          if (fromNativeBgTick && now - lastInferenceTs < Math.max(26, effectiveIntervalMs - 5)) {
             return;
           }
 
@@ -2273,4 +2304,4 @@ export function HandTrackerCamera({
       </div>
     </div>
   );
-}
+});

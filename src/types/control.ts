@@ -88,12 +88,22 @@ export interface GestureMetadata {
   fingerCount?: number;
 }
 
+export type PointerAccelerationMode = 'off' | 'balanced' | 'precision';
+
 export interface TouchpadSettings {
-  sensitivity: number; // 0.5 - 3.0
-  scrollSpeed: number; // 0.5 - 2.5
-  twoFingerDrawMode: boolean; // 2-finger drag = continuous press-and-hold draw/move mode
+  sensitivity: number; // 0.4 - 3.5
+  pointerAcceleration: PointerAccelerationMode; // Ballistic laptop pointer curve
+  scrollSpeed: number; // 0.4 - 3.0
+  scrollInertia: boolean; // Kinetic smooth scrolling momentum
+  twoFingerDrawMode: boolean; // false = laptop 2-finger scroll (default), true = 2-finger press-and-hold draw/move
   naturalScroll: boolean;
   tapToClick: boolean;
+  tapAndDrag: boolean; // Double-tap & hold to drag with 1 finger (MacBook / Windows Precision)
+  dragLockContinuation: boolean; // Brief grace window at pad edge to lift and keep dragging
+  threeFingerDrag: boolean; // MacBook 3-finger drag (moves pointer with press held)
+  edgeScroll: boolean; // Right-edge 1-finger vertical scroll strip
+  bottomRightClickZone: boolean; // Tapping bottom-right corner acts as right-click
+  palmRejection: boolean; // Filters wide accidental palm contacts
   hapticFeedback: boolean;
   showMouseButtons: boolean;
   showTouchRipples: boolean;
@@ -333,11 +343,19 @@ export const DEFAULT_HAND_MAPPINGS: Record<HandGestureId, ActionId> = {
 
 export const DEFAULT_SETTINGS: AppSettings = {
   touchpad: {
-    sensitivity: 1.4,
-    scrollSpeed: 1.2,
-    twoFingerDrawMode: true,
+    sensitivity: 1.45,
+    pointerAcceleration: 'balanced',
+    scrollSpeed: 1.25,
+    scrollInertia: true,
+    twoFingerDrawMode: false,
     naturalScroll: true,
     tapToClick: true,
+    tapAndDrag: true,
+    dragLockContinuation: true,
+    threeFingerDrag: false,
+    edgeScroll: false,
+    bottomRightClickZone: true,
+    palmRejection: true,
     hapticFeedback: true,
     showMouseButtons: true,
     showTouchRipples: true,

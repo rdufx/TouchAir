@@ -67,6 +67,7 @@ import type {
   NahEffectSettings,
   NavigationTab,
   RemoteAppInfo,
+  TouchpadSettings,
 } from './types/control';
 
 function getInitialUrlParams(): { room?: string; role?: DeviceRole; lanIp?: string } {
@@ -115,6 +116,10 @@ export default function App() {
     dragLocked: false,
     laserMode: false,
   });
+  const cursorPosRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.48 });
+  const lastCursorUiSyncRef = useRef<number>(0);
+  const activeTabRef = useRef<NavigationTab>(activeTab);
+  activeTabRef.current = activeTab;
   const [recentEvents, setRecentEvents] = useState<ExecutedActionEvent[]>([]);
   const [lastActionTick, setLastActionTick] = useState<ExecutedActionEvent | null>(null);
   const [activeNahPopup, setActiveNahPopup] = useState<ActiveNahPopup | null>(null);
@@ -303,29 +308,44 @@ export default function App() {
     [settings.nahEffect]
   );
 
-  const applyCursorDeltaLocally = useCallback((dx: number, dy: number, forwardToNative = false) => {
-    setCursor((prev) => {
-      const nextX = Math.max(0.01, Math.min(0.99, prev.x + dx / 520));
-      const nextY = Math.max(0.01, Math.min(0.99, prev.y + dy / 360));
+  const syncCursorUiPosition = useCallback((nextX: number, nextY: number) => {
+    // Zero React/DOM work while app is in background (Android background self-control / receiver mode)
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const now = performance.now();
+    // Full 60fps UI updates on Camera Test Sandbox tab; throttled 8Hz readout on Tablet/Touchpad tabs
+    const minUiIntervalMs = activeTabRef.current === 'camera' ? 0 : 120;
+    if (minUiIntervalMs > 0 && now - lastCursorUiSyncRef.current < minUiIntervalMs) return;
+    lastCursorUiSyncRef.current = now;
+    setCursor((prev) => (prev.x === nextX && prev.y === nextY ? prev : { ...prev, x: nextX, y: nextY }));
+  }, []);
+
+  const applyCursorDeltaLocally = useCallback(
+    (dx: number, dy: number, forwardToNative = false) => {
+      const nextX = Math.max(0.01, Math.min(0.99, cursorPosRef.current.x + dx / 520));
+      const nextY = Math.max(0.01, Math.min(0.99, cursorPosRef.current.y + dy / 360));
+      cursorPosRef.current.x = nextX;
+      cursorPosRef.current.y = nextY;
       if (forwardToNative) {
         dispatchNativeCursorBridge(nextX, nextY);
       }
-      return { ...prev, x: nextX, y: nextY };
-    });
-  }, []);
+      syncCursorUiPosition(nextX, nextY);
+    },
+    [syncCursorUiPosition]
+  );
 
-  const applyCursorAbsoluteLocally = useCallback((x: number, y: number, forwardToNative = false) => {
-    const nextX = Math.max(0.01, Math.min(0.99, x));
-    const nextY = Math.max(0.01, Math.min(0.99, y));
-    if (forwardToNative) {
-      dispatchNativeCursorBridge(nextX, nextY);
-    }
-    setCursor((prev) => ({
-      ...prev,
-      x: nextX,
-      y: nextY,
-    }));
-  }, []);
+  const applyCursorAbsoluteLocally = useCallback(
+    (x: number, y: number, forwardToNative = false) => {
+      const nextX = Math.max(0.01, Math.min(0.99, x));
+      const nextY = Math.max(0.01, Math.min(0.99, y));
+      cursorPosRef.current.x = nextX;
+      cursorPosRef.current.y = nextY;
+      if (forwardToNative) {
+        dispatchNativeCursorBridge(nextX, nextY);
+      }
+      syncCursorUiPosition(nextX, nextY);
+    },
+    [syncCursorUiPosition]
+  );
 
   const applyScrollLocally = useCallback((dx: number, dy: number, forwardToNative = false) => {
     if (forwardToNative) {
@@ -352,13 +372,10 @@ export default function App() {
       const hasCoords = typeof x === 'number' && typeof y === 'number' && Number.isFinite(x) && Number.isFinite(y);
       const clampedX = hasCoords ? Math.max(0.01, Math.min(0.99, x)) : undefined;
       const clampedY = hasCoords ? Math.max(0.01, Math.min(0.99, y)) : undefined;
-
-      setCursor((prev) => ({
-        ...prev,
-        x: clampedX ?? prev.x,
-        y: clampedY ?? prev.y,
-        pressed: state === 'down',
-      }));
+      if (clampedX !== undefined && clampedY !== undefined) {
+        cursorPosRef.current.x = clampedX;
+        cursorPosRef.current.y = clampedY;
+      }
 
       if (forwardToNative) {
         if (state === 'down') {
@@ -366,6 +383,15 @@ export default function App() {
         } else {
           dispatchNativePointerUpBridge(clampedX ?? -1, clampedY ?? -1);
         }
+      }
+
+      if (typeof document === 'undefined' || !document.hidden) {
+        setCursor((prev) => ({
+          ...prev,
+          x: clampedX ?? prev.x,
+          y: clampedY ?? prev.y,
+          pressed: state === 'down',
+        }));
       }
 
       if (state === 'down') {
@@ -679,6 +705,16 @@ export default function App() {
     return undefined;
   }, [remoteAppsState.apps.length, role, socket]);
 
+  const handleUpdateTouchpadSettings = useCallback(
+    (patch: Partial<TouchpadSettings>) => {
+      handleUpdateSettings({
+        ...settings,
+        touchpad: { ...settings.touchpad, ...patch },
+      });
+    },
+    [settings, handleUpdateSettings]
+  );
+
   const handleUpdatePhoneCamera = useCallback(
     (patch: Partial<CameraTrackingSettings>) => {
       handleUpdateSettings({
@@ -708,6 +744,7 @@ export default function App() {
     socket.sendMessage({
       type: 'settings:sync',
       settings: {
+        touchpad: settings.touchpad,
         touchMappings: settings.touchMappings,
         phoneHandMappings: settings.phoneHandMappings,
         tabletHandMappings: settings.tabletHandMappings,
@@ -948,6 +985,7 @@ export default function App() {
               onTriggerAction={handleTriggerAction}
               onSendText={handleSendText}
               onOpenSettings={() => openSettingsSection('touch')}
+              onUpdateTouchpadSettings={handleUpdateTouchpadSettings}
             />
             <AppLauncherPanel
               scannedApps={remoteAppsState.apps}
@@ -1027,6 +1065,7 @@ export default function App() {
             onStartUpdateDownload={handleStartUpdateDownload}
             onInstallPendingUpdate={handleInstallPendingUpdate}
             onPreviewNahEffect={() => handleTriggerAction('nah_popup', 'touchpad', 'Nah Efekti Önizleme')}
+            onTestUnlockPin={() => handleTriggerAction('unlock_tablet', 'touchpad', 'PIN Kilit Açma Testi')}
           />
         )}
       </main>

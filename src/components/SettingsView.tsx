@@ -49,7 +49,9 @@ import {
   type NahEffectColor,
   type NahEffectPreset,
   type NahEffectSettings,
+  type PointerAccelerationMode,
   type TouchGestureId,
+  type TouchpadSettings,
 } from '../types/control';
 
 export type SettingsSection = 'touch' | 'phone_camera' | 'tablet_camera' | 'android';
@@ -66,6 +68,7 @@ interface SettingsViewProps {
   onStartUpdateDownload?: () => void;
   onInstallPendingUpdate?: () => void;
   onPreviewNahEffect?: () => void;
+  onTestUnlockPin?: () => void;
 }
 
 const ACTION_CATEGORIES: ActionCategory[] = [
@@ -121,7 +124,7 @@ function CameraTuningBlock({
         <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
           {(
             [
-              { id: 'fast', label: 'Hızlı (320p)' },
+              { id: 'fast', label: 'Hızlı (320p · 30fps)' },
               { id: 'balanced', label: 'Dengeli (480p)' },
               { id: 'quality', label: 'Yüksek (640p)' },
             ] as Array<{ id: CameraPerformanceMode; label: string }>
@@ -462,6 +465,7 @@ export function SettingsView({
   onStartUpdateDownload,
   onInstallPendingUpdate,
   onPreviewNahEffect,
+  onTestUnlockPin,
 }: SettingsViewProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [syncedNotice, setSyncedNotice] = useState(false);
@@ -621,24 +625,156 @@ export function SettingsView({
         })}
       </div>
 
-      {/* SECTION 1: TOUCHPAD GESTURE MAPPINGS */}
+      {/* SECTION 1: PRECISION LAPTOP TOUCHPAD & GESTURE MAPPINGS */}
       {section === 'touch' && (
         <div className="space-y-4">
-          <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] p-4 sm:p-5 space-y-4">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Dokunmatik Yüzey Hassasiyeti</h3>
+          {/* Quick Laptop Trackpad Presets */}
+          <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] p-4 sm:p-5 space-y-3.5">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Hazır Laptop Touchpad Profilleri
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Tek dokunuşla MacBook, Windows Precision veya Çizim odaklı trackpad mekaniklerine geçin.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+              {(
+                [
+                  {
+                    id: 'macbook',
+                    title: 'MacBook / Laptop',
+                    desc: 'Dengeli ivme · 2P ataletli kaydırma · Çift dokun sürükle',
+                    patch: {
+                      sensitivity: 1.45,
+                      pointerAcceleration: 'balanced',
+                      scrollSpeed: 1.25,
+                      scrollInertia: true,
+                      twoFingerDrawMode: false,
+                      naturalScroll: true,
+                      tapToClick: true,
+                      tapAndDrag: true,
+                      dragLockContinuation: true,
+                      threeFingerDrag: false,
+                      edgeScroll: false,
+                      bottomRightClickZone: true,
+                      palmRejection: true,
+                    },
+                  },
+                  {
+                    id: 'windows',
+                    title: 'Windows Precision',
+                    desc: 'Hızlı ivme · Klasik kaydırma yönü · Sağ kenar şeridi',
+                    patch: {
+                      sensitivity: 1.6,
+                      pointerAcceleration: 'precision',
+                      scrollSpeed: 1.35,
+                      scrollInertia: true,
+                      twoFingerDrawMode: false,
+                      naturalScroll: false,
+                      tapToClick: true,
+                      tapAndDrag: true,
+                      dragLockContinuation: false,
+                      threeFingerDrag: false,
+                      edgeScroll: true,
+                      bottomRightClickZone: true,
+                      palmRejection: true,
+                    },
+                  },
+                  {
+                    id: 'mac3f',
+                    title: 'MacBook 3-Parmak',
+                    desc: '3 parmakla pencere/nesne sürükle · 2P kaydırma',
+                    patch: {
+                      sensitivity: 1.45,
+                      pointerAcceleration: 'balanced',
+                      scrollSpeed: 1.25,
+                      scrollInertia: true,
+                      twoFingerDrawMode: false,
+                      naturalScroll: true,
+                      tapToClick: true,
+                      tapAndDrag: true,
+                      dragLockContinuation: true,
+                      threeFingerDrag: true,
+                      edgeScroll: false,
+                      bottomRightClickZone: true,
+                      palmRejection: true,
+                    },
+                  },
+                  {
+                    id: 'draw',
+                    title: 'Çizim & Not Modu',
+                    desc: 'Doğrusal 1:1 imleç · 2P basılı çizim · Kenar kaydırma',
+                    patch: {
+                      sensitivity: 1.15,
+                      pointerAcceleration: 'off',
+                      scrollSpeed: 1.05,
+                      scrollInertia: false,
+                      twoFingerDrawMode: true,
+                      naturalScroll: true,
+                      tapToClick: true,
+                      tapAndDrag: true,
+                      dragLockContinuation: true,
+                      threeFingerDrag: false,
+                      edgeScroll: true,
+                      bottomRightClickZone: false,
+                      palmRejection: true,
+                    },
+                  },
+                ] as Array<{ id: string; title: string; desc: string; patch: Partial<TouchpadSettings> }>
+              ).map((preset) => {
+                const isActive =
+                  settings.touchpad.twoFingerDrawMode === preset.patch.twoFingerDrawMode &&
+                  settings.touchpad.pointerAcceleration === preset.patch.pointerAcceleration &&
+                  settings.touchpad.threeFingerDrag === preset.patch.threeFingerDrag &&
+                  settings.touchpad.naturalScroll === preset.patch.naturalScroll &&
+                  settings.touchpad.edgeScroll === preset.patch.edgeScroll;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      onChangeSettings({
+                        ...settings,
+                        touchpad: { ...settings.touchpad, ...preset.patch },
+                      })
+                    }
+                    className={`text-left p-3 rounded-xl border transition-colors cursor-pointer ${
+                      isActive
+                        ? 'bg-emerald-500/10 border-emerald-500 text-slate-900 dark:text-white'
+                        : 'bg-slate-50 dark:bg-[#0E1013] border-slate-200 dark:border-[#262B35] text-slate-700 dark:text-slate-300 hover:border-emerald-400/60'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">{preset.title}</div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                      {preset.desc}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Pointer Speed, Acceleration & 2-Finger Mode */}
+          <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] p-4 sm:p-5 space-y-5">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              İmleç Fiziği, İvme ve 2 Parmak Davranışı
+            </h3>
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <label className="block">
                 <div className="flex items-center justify-between text-xs mb-1.5">
                   <span className="text-slate-600 dark:text-slate-300">İmleç Hassasiyeti</span>
                   <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                    {settings.touchpad.sensitivity.toFixed(1)}×
+                    {settings.touchpad.sensitivity.toFixed(2)}×
                   </span>
                 </div>
                 <input
                   type="range"
-                  min={0.5}
-                  max={3}
-                  step={0.1}
+                  min={0.4}
+                  max={3.5}
+                  step={0.05}
                   value={settings.touchpad.sensitivity}
                   onChange={(e) =>
                     onChangeSettings({
@@ -646,7 +782,7 @@ export function SettingsView({
                       touchpad: { ...settings.touchpad, sensitivity: Number(e.target.value) },
                     })
                   }
-                  className="w-full accent-blue-600 cursor-pointer"
+                  className="w-full accent-emerald-600 cursor-pointer"
                 />
               </label>
 
@@ -654,14 +790,14 @@ export function SettingsView({
                 <div className="flex items-center justify-between text-xs mb-1.5">
                   <span className="text-slate-600 dark:text-slate-300">Kaydırma Hızı</span>
                   <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                    {settings.touchpad.scrollSpeed.toFixed(1)}×
+                    {settings.touchpad.scrollSpeed.toFixed(2)}×
                   </span>
                 </div>
                 <input
                   type="range"
-                  min={0.5}
-                  max={2.5}
-                  step={0.1}
+                  min={0.4}
+                  max={3.0}
+                  step={0.05}
                   value={settings.touchpad.scrollSpeed}
                   onChange={(e) =>
                     onChangeSettings({
@@ -669,38 +805,190 @@ export function SettingsView({
                       touchpad: { ...settings.touchpad, scrollSpeed: Number(e.target.value) },
                     })
                   }
-                  className="w-full accent-blue-600 cursor-pointer"
+                  className="w-full accent-cyan-600 cursor-pointer"
                 />
               </label>
             </div>
 
-            <div className="flex flex-wrap gap-x-5 gap-y-2.5 pt-1">
-              {[
-                { key: 'twoFingerDrawMode' as const, label: '2 parmak sürükleme: Çizim / Basılı Tutarak Hareket Modu' },
-                { key: 'tapToClick' as const, label: 'Dokunarak tıkla' },
-                { key: 'naturalScroll' as const, label: 'Doğal kaydırma yönü' },
-                { key: 'hapticFeedback' as const, label: 'Titreşim geri bildirimi' },
-                { key: 'showMouseButtons' as const, label: 'Alt fare tuşlarını göster' },
-                { key: 'showTouchRipples' as const, label: 'Parmak izlerini göster' },
-              ].map((item) => (
-                <label
-                  key={item.key}
-                  className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer"
-                >
-                  <input
-                    type="checkbox"
-                    checked={Boolean(settings.touchpad[item.key])}
-                    onChange={(e) =>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* Ballistic Acceleration Selector */}
+              <div>
+                <div className="text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  İmleç İvmesi (Laptop Hız Eğrisi)
+                </div>
+                <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
+                  {(
+                    [
+                      { id: 'off', label: 'Doğrusal' },
+                      { id: 'balanced', label: 'Dengeli (Laptop)' },
+                      { id: 'precision', label: 'Hassas (Hızlı)' },
+                    ] as Array<{ id: PointerAccelerationMode; label: string }>
+                  ).map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      onClick={() =>
+                        onChangeSettings({
+                          ...settings,
+                          touchpad: { ...settings.touchpad, pointerAcceleration: mode.id },
+                        })
+                      }
+                      className={`flex-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                        (settings.touchpad.pointerAcceleration ?? 'balanced') === mode.id
+                          ? 'bg-white dark:bg-[#222732] text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      {mode.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  Yavaş harekette piksel hassasiyeti, hızlı savurmada geniş ekran geçişi sağlar.
+                </p>
+              </div>
+
+              {/* 2-Finger Drag Mode Selector */}
+              <div>
+                <div className="text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  2 Parmak Sürükleme Davranışı
+                </div>
+                <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#0E1013] border border-slate-200 dark:border-[#252A34]">
+                  <button
+                    type="button"
+                    onClick={() =>
                       onChangeSettings({
                         ...settings,
-                        touchpad: { ...settings.touchpad, [item.key]: e.target.checked },
+                        touchpad: { ...settings.touchpad, twoFingerDrawMode: false },
                       })
                     }
-                    className="w-4 h-4 rounded accent-emerald-600"
-                  />
-                  {item.label}
-                </label>
-              ))}
+                    className={`flex-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                      !settings.touchpad.twoFingerDrawMode
+                        ? 'bg-white dark:bg-[#222732] text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    Sayfa Kaydırma (Laptop)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeSettings({
+                        ...settings,
+                        touchpad: { ...settings.touchpad, twoFingerDrawMode: true },
+                      })
+                    }
+                    className={`flex-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                      settings.touchpad.twoFingerDrawMode
+                        ? 'bg-white dark:bg-[#222732] text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    Çizim / Basılı Sürükle
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  Dokunmatik yüzeyin sol altından da tek dokunuşla anında geçiş yapabilirsiniz.
+                </p>
+              </div>
+            </div>
+
+            {/* Laptop Trackpad Mechanics Checkboxes */}
+            <div className="pt-2 border-t border-slate-100 dark:border-[#232832]">
+              <div className="text-xs font-medium text-slate-700 dark:text-slate-300 mb-3">
+                Laptop Trackpad Mekanikleri
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {(
+                  [
+                    {
+                      key: 'scrollInertia',
+                      label: 'Ataletli Akıcı Kaydırma',
+                      hint: 'Parmakları kaldırınca kaydırma yumuşakça süzülür',
+                    },
+                    {
+                      key: 'tapAndDrag',
+                      label: 'Çift Dokun & Sürükle',
+                      hint: 'İki kez dokunup 2. dokunuşta basılı sürükleyin',
+                    },
+                    {
+                      key: 'dragLockContinuation',
+                      label: 'Kenarda Sürükleme Devamı',
+                      hint: 'Sürüklerken kenarda parmak kaldırıp devam edin',
+                    },
+                    {
+                      key: 'threeFingerDrag',
+                      label: '3 Parmakla Sürükle (MacBook)',
+                      hint: '3 parmak kaydırma yerine doğrudan nesne taşır',
+                    },
+                    {
+                      key: 'bottomRightClickZone',
+                      label: 'Sağ Alt Köşe Sağ Tık',
+                      hint: 'Sağ alt köşeye dokunma fiziksel sağ tık yapar',
+                    },
+                    {
+                      key: 'edgeScroll',
+                      label: 'Sağ Kenar Kaydırma Şeridi',
+                      hint: 'Tek parmakla sağ kenardan dikey kaydırma',
+                    },
+                    {
+                      key: 'palmRejection',
+                      label: 'Avuç İçi Reddetme',
+                      hint: 'Kenara değen avuç / geniş temasları filtreler',
+                    },
+                    {
+                      key: 'tapToClick',
+                      label: 'Dokunarak Tıkla (Tap-to-Click)',
+                      hint: '1/2/3/4 parmak kısa dokunuşlarını etkinleştirir',
+                    },
+                    {
+                      key: 'naturalScroll',
+                      label: 'Doğal Kaydırma Yönü',
+                      hint: 'İçerik parmak yönünde kayar (MacBook tarzı)',
+                    },
+                    {
+                      key: 'hapticFeedback',
+                      label: 'Titreşim Geri Bildirimi',
+                      hint: 'Tıklama ve hareketlerde ince dokunsal his',
+                    },
+                    {
+                      key: 'showMouseButtons',
+                      label: 'Alt Fiziksel Fare Tuşları',
+                      hint: 'Sol tuşa basılı tut + yüzeyde sürükle + Kilit',
+                    },
+                    {
+                      key: 'showTouchRipples',
+                      label: 'Parmak Temas Halkaları',
+                      hint: 'Yüzeydeki aktif parmak noktalarını gösterir',
+                    },
+                  ] as Array<{ key: keyof TouchpadSettings; label: string; hint: string }>
+                ).map((item) => (
+                  <label
+                    key={item.key}
+                    className="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-50/70 dark:bg-[#0E1013] border border-slate-200/80 dark:border-[#242933] cursor-pointer hover:border-emerald-500/45 transition-colors"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={Boolean(settings.touchpad[item.key])}
+                      onChange={(e) =>
+                        onChangeSettings({
+                          ...settings,
+                          touchpad: { ...settings.touchpad, [item.key]: e.target.checked },
+                        })
+                      }
+                      className="w-4 h-4 mt-0.5 rounded accent-emerald-600 shrink-0"
+                    />
+                    <span className="min-w-0">
+                      <span className="block text-xs font-medium text-slate-800 dark:text-slate-200 leading-snug">
+                        {item.label}
+                      </span>
+                      <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                        {item.hint}
+                      </span>
+                    </span>
+                  </label>
+                ))}
+              </div>
             </div>
           </div>
 
@@ -949,6 +1237,16 @@ export function SettingsView({
                       className="min-h-[42px] px-3 rounded-xl bg-slate-100 dark:bg-[#1E232D] hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-red-600 dark:hover:text-red-400 whitespace-nowrap cursor-pointer"
                     >
                       Temizle
+                    </button>
+                  )}
+                  {onTestUnlockPin && (
+                    <button
+                      type="button"
+                      disabled={!settings.tabletUnlockPin.trim()}
+                      onClick={onTestUnlockPin}
+                      className="min-h-[42px] px-3 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-45 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+                    >
+                      Kilidi Aç (Test)
                     </button>
                   )}
                 </div>

@@ -195,9 +195,9 @@ function writeAccessibilityResources() {
 
   const accessibilityXml = `<?xml version="1.0" encoding="utf-8"?>
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged|typeViewFocused"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewFocused"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds|flagIncludeNotImportantViews"
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
     android:description="@string/touchair_accessibility_description"
@@ -627,11 +627,12 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private static final long MAX_MOVE_SEGMENT_MS = 46L;
     private static final long RELEASE_SEGMENT_MS = 18L;
 
-    // Scroll delta accumulator so 60Hz touchpad scroll frames become smooth system swipes
+    // Scroll delta accumulator so 60Hz/120Hz touchpad & kinetic inertia frames become chained smooth system swipes
     private static final Object scrollLock = new Object();
     private static double pendingScrollX = 0;
     private static double pendingScrollY = 0;
     private static boolean scrollScheduled = false;
+    private static boolean scrollInFlight = false;
 
     private static volatile int desiredTouchGeneration = 0;
 
@@ -701,10 +702,14 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         private final Path arrowPath = new Path();
         private final Path leftFacetPath = new Path();
         private final float density;
+        private float renderCursorX = 0.5f;
+        private float renderCursorY = 0.5f;
+        private boolean hasRenderedOnce = false;
 
         FullScreenCursorView(Context context) {
             super(context);
             this.density = context.getResources().getDisplayMetrics().density;
+            setLayerType(View.LAYER_TYPE_HARDWARE, null);
 
             fillPaint.setStyle(Paint.Style.FILL);
             facetPaint.setStyle(Paint.Style.FILL);
@@ -728,9 +733,29 @@ public class TouchAirAccessibilityService extends AccessibilityService {
             int h = getHeight();
             if (w <= 0 || h <= 0) return;
 
+            // Smooth 60-120Hz display-vsync glide: eliminates camera 24-30fps steppiness while keeping zero-lag feel
+            float targetX = cursorX;
+            float targetY = cursorY;
+            if (!hasRenderedOnce) {
+                renderCursorX = targetX;
+                renderCursorY = targetY;
+                hasRenderedOnce = true;
+            } else {
+                float dx = targetX - renderCursorX;
+                float dy = targetY - renderCursorY;
+                if (Math.abs(dx) > 0.00045f || Math.abs(dy) > 0.00045f) {
+                    renderCursorX += dx * 0.52f;
+                    renderCursorY += dy * 0.52f;
+                    postInvalidateOnAnimation();
+                } else {
+                    renderCursorX = targetX;
+                    renderCursorY = targetY;
+                }
+            }
+
             float d = density;
-            float tipX = Math.max(2f, Math.min(w - 2f, cursorX * w));
-            float tipY = Math.max(2f, Math.min(h - 2f, cursorY * h));
+            float tipX = Math.max(2f, Math.min(w - 2f, renderCursorX * w));
+            float tipY = Math.max(2f, Math.min(h - 2f, renderCursorY * h));
 
             // 1. Animated dark-green click / tap ripple ring at the exact pointer tip
             long now = SystemClock.uptimeMillis();
@@ -1584,23 +1609,32 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         synchronized (scrollLock) {
             pendingScrollX += dx;
             pendingScrollY += dy;
-            if (scrollScheduled) return;
+            if (scrollScheduled || scrollInFlight) return;
             scrollScheduled = true;
         }
 
-        mainHandler.postDelayed(() -> {
-            double accX;
-            double accY;
-            synchronized (scrollLock) {
-                accX = pendingScrollX;
-                accY = pendingScrollY;
+        mainHandler.postDelayed(() -> flushPendingScroll(svc), 44);
+    }
+
+    private static void flushPendingScroll(TouchAirAccessibilityService svc) {
+        if (svc == null) return;
+        double accX;
+        double accY;
+        synchronized (scrollLock) {
+            scrollScheduled = false;
+            if (scrollInFlight) return;
+            accX = pendingScrollX;
+            accY = pendingScrollY;
+            if (Math.abs(accX) < 2.5 && Math.abs(accY) < 2.5) {
                 pendingScrollX = 0;
                 pendingScrollY = 0;
-                scrollScheduled = false;
+                return;
             }
-            if (Math.abs(accX) < 3 && Math.abs(accY) < 3) return;
-            svc.dispatchScrollAtCursor(accX, accY);
-        }, 85);
+            pendingScrollX = 0;
+            pendingScrollY = 0;
+            scrollInFlight = true;
+        }
+        svc.dispatchScrollAtCursor(accX, accY);
     }
 
     public static void performTextInput(Context context, String text) {
@@ -1841,34 +1875,73 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     }
 
     private void dispatchScrollAtCursor(double accX, double accY) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            synchronized (scrollLock) {
+                scrollInFlight = false;
+            }
+            return;
+        }
         Point size = getRealScreenSize();
         float[] pt = resolveCursorScreenPx(cursorX, cursorY);
         float cx = Math.max(size.x * 0.12f, Math.min(size.x * 0.88f, pt[0]));
-        float cy = Math.max(size.y * 0.18f, Math.min(size.y * 0.82f, pt[1]));
+        float cy = Math.max(size.y * 0.16f, Math.min(size.y * 0.84f, pt[1]));
 
-        float distX;
-        float distY;
-        if (Math.abs(accY) >= Math.abs(accX)) {
-            distX = 0f;
-            float mag = (float) Math.max(120.0, Math.min(size.y * 0.42, Math.abs(accY) * 4.5));
+        double absX = Math.abs(accX);
+        double absY = Math.abs(accY);
+        float distX = 0f;
+        float distY = 0f;
+
+        boolean allowBoth = Math.min(absX, absY) >= Math.max(absX, absY) * 0.38;
+        if (allowBoth || absY >= absX) {
+            float magY = (float) Math.max(68.0, Math.min(size.y * 0.44, absY * 5.0));
             // Positive scroll dy = scroll page down = finger drags upward on Android screen
-            distY = accY > 0 ? -mag : mag;
-        } else {
-            distY = 0f;
-            float mag = (float) Math.max(120.0, Math.min(size.x * 0.42, Math.abs(accX) * 4.5));
-            distX = accX > 0 ? -mag : mag;
+            distY = accY > 0 ? -magY : magY;
+        }
+        if (allowBoth || absX > absY) {
+            float magX = (float) Math.max(68.0, Math.min(size.x * 0.44, absX * 5.0));
+            distX = accX > 0 ? -magX : magX;
         }
 
         float endX = Math.max(24f, Math.min(size.x - 24f, cx + distX));
         float endY = Math.max(24f, Math.min(size.y - 24f, cy + distY));
+        double totalPx = Math.hypot(endX - cx, endY - cy);
+        long durationMs = Math.max(82L, Math.min(148L, Math.round(78.0 + totalPx * 0.13)));
 
         Path path = new Path();
         path.moveTo(cx, cy);
         path.lineTo(endX, endY);
         GestureDescription.Builder builder = new GestureDescription.Builder();
-        builder.addStroke(new GestureDescription.StrokeDescription(path, 0, 170));
-        dispatchGesture(builder.build(), null, null);
+        builder.addStroke(new GestureDescription.StrokeDescription(path, 0, durationMs));
+
+        final GestureResultCallback cb = new GestureResultCallback() {
+            private void onDone() {
+                boolean hasMore;
+                synchronized (scrollLock) {
+                    scrollInFlight = false;
+                    hasMore = Math.abs(pendingScrollX) >= 2.5 || Math.abs(pendingScrollY) >= 2.5;
+                }
+                if (hasMore) {
+                    mainHandler.post(() -> flushPendingScroll(TouchAirAccessibilityService.this));
+                }
+            }
+
+            @Override
+            public void onCompleted(GestureDescription gestureDescription) {
+                onDone();
+            }
+
+            @Override
+            public void onCancelled(GestureDescription gestureDescription) {
+                onDone();
+            }
+        };
+
+        boolean dispatched = dispatchGesture(builder.build(), cb, null);
+        if (!dispatched) {
+            synchronized (scrollLock) {
+                scrollInFlight = false;
+            }
+        }
     }
 
     private void performTapAtCursor(long durationMs) {
@@ -1947,7 +2020,8 @@ public class TouchAirAccessibilityService extends AccessibilityService {
 
     private List<AccessibilityNodeInfo> collectAllAccessibleNodes() {
         List<AccessibilityNodeInfo> all = new ArrayList<>();
-        ArrayDeque<AccessibilityNodeInfo> queue = new ArrayDeque<>();
+        ArrayDeque<AccessibilityNodeInfo> priorityQueue = new ArrayDeque<>();
+        ArrayDeque<AccessibilityNodeInfo> otherQueue = new ArrayDeque<>();
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 List<AccessibilityWindowInfo> windows = getWindows();
@@ -1955,20 +2029,34 @@ public class TouchAirAccessibilityService extends AccessibilityService {
                     for (AccessibilityWindowInfo win : windows) {
                         if (win == null) continue;
                         AccessibilityNodeInfo root = win.getRoot();
-                        if (root != null) {
-                            queue.add(root);
+                        if (root == null) continue;
+                        CharSequence pkgCs = root.getPackageName();
+                        String pkg = pkgCs != null ? pkgCs.toString().toLowerCase(Locale.US) : "";
+                        boolean isKeyguardWin = pkg.contains("systemui")
+                            || pkg.contains("keyguard")
+                            || pkg.contains("lockscreen")
+                            || win.getType() == AccessibilityWindowInfo.TYPE_SYSTEM;
+                        if (isKeyguardWin) {
+                            priorityQueue.add(root);
+                        } else {
+                            otherQueue.add(root);
                         }
                     }
                 }
             }
-            if (queue.isEmpty()) {
+            if (priorityQueue.isEmpty() && otherQueue.isEmpty()) {
                 AccessibilityNodeInfo active = getRootInActiveWindow();
                 if (active != null) {
-                    queue.add(active);
+                    priorityQueue.add(active);
                 }
             }
+
+            ArrayDeque<AccessibilityNodeInfo> queue = new ArrayDeque<>();
+            queue.addAll(priorityQueue);
+            queue.addAll(otherQueue);
+
             int visited = 0;
-            while (!queue.isEmpty() && visited < 400) {
+            while (!queue.isEmpty() && visited < 1600) {
                 AccessibilityNodeInfo node = queue.poll();
                 if (node == null) continue;
                 visited++;
@@ -1986,26 +2074,36 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         return all;
     }
 
-    private boolean clickOrTapNode(AccessibilityNodeInfo node) {
+    /**
+     * Taps a lock screen keyguard node using a real physical touch gesture first (Android SystemUI
+     * NumPadKey on Samsung One UI, Xiaomi HyperOS/MIUI, and Android 12-15 often ignores ACTION_CLICK).
+     */
+    private boolean tapKeyguardNode(AccessibilityNodeInfo node) {
         if (node == null) return false;
         try {
+            Rect bounds = new Rect();
+            node.getBoundsInScreen(bounds);
+            if (!bounds.isEmpty() && bounds.width() > 6 && bounds.height() > 6) {
+                performTapAtPx(bounds.exactCenterX(), bounds.exactCenterY(), 55);
+                return true;
+            }
             if (node.isClickable() && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                 return true;
             }
             AccessibilityNodeInfo parent = node.getParent();
             int depth = 0;
             while (parent != null && depth < 3) {
+                Rect pBounds = new Rect();
+                parent.getBoundsInScreen(pBounds);
+                if (!pBounds.isEmpty() && pBounds.width() > 6 && pBounds.height() > 6) {
+                    performTapAtPx(pBounds.exactCenterX(), pBounds.exactCenterY(), 55);
+                    return true;
+                }
                 if (parent.isClickable() && parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                     return true;
                 }
                 parent = parent.getParent();
                 depth++;
-            }
-            Rect bounds = new Rect();
-            node.getBoundsInScreen(bounds);
-            if (!bounds.isEmpty() && bounds.width() > 4 && bounds.height() > 4) {
-                performTapAtPx(bounds.exactCenterX(), bounds.exactCenterY(), 45);
-                return true;
             }
         } catch (Exception ignored) {
         }
@@ -2017,85 +2115,240 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         String idExact1 = "key" + digit;
         String idExact2 = "digit_" + digit;
         String idExact3 = "pin_key_" + digit;
-        AccessibilityNodeInfo fallbackMatch = null;
+        String idExact4 = "num" + digit;
+        String idExact5 = "btn_" + digit;
+        String idExact6 = "button_" + digit;
+        Point screen = getRealScreenSize();
+        float minKeypadY = screen.y * 0.22f;
+
+        AccessibilityNodeInfo bestNode = null;
+        int bestScore = -1;
 
         for (AccessibilityNodeInfo node : nodes) {
             if (node == null || !node.isVisibleToUser()) continue;
+            Rect bounds = new Rect();
+            node.getBoundsInScreen(bounds);
+            if (bounds.isEmpty() || bounds.width() < 8 || bounds.height() < 8) continue;
+            // Ignore huge full-screen containers or top status-bar/clock digits
+            if (bounds.width() > screen.x * 0.55f || bounds.height() > screen.y * 0.35f) continue;
+
+            CharSequence pkgCs = node.getPackageName();
+            String pkg = pkgCs != null ? pkgCs.toString().toLowerCase(Locale.US) : "";
+            boolean isSysUi = pkg.contains("systemui") || pkg.contains("keyguard") || pkg.contains("lockscreen");
+            boolean inKeypadArea = bounds.centerY() >= minKeypadY;
+
             String resId = node.getViewIdResourceName();
+            int score = 0;
             if (resId != null) {
                 String lowerId = resId.toLowerCase(Locale.US);
-                if (lowerId.endsWith("/" + idExact1) || lowerId.endsWith("/" + idExact2)
-                    || lowerId.endsWith("/" + idExact3) || lowerId.endsWith(":id/" + idExact1)) {
-                    return node;
+                if (lowerId.contains("clock") || lowerId.contains("time") || lowerId.contains("date") || lowerId.contains("battery")) {
+                    continue;
+                }
+                if (lowerId.endsWith("/" + idExact1) || lowerId.endsWith(":id/" + idExact1)
+                    || lowerId.endsWith("/" + idExact2) || lowerId.endsWith("/" + idExact3)
+                    || lowerId.endsWith("/" + idExact4) || lowerId.endsWith("/" + idExact5)
+                    || lowerId.endsWith("/" + idExact6)) {
+                    score = 100;
                 }
             }
-            CharSequence textCs = node.getText();
-            if (textCs != null) {
-                String t = textCs.toString().trim();
-                if (t.equals(dStr)) {
-                    fallbackMatch = node;
+
+            if (score == 0) {
+                CharSequence textCs = node.getText();
+                if (textCs != null && textCs.toString().trim().equals(dStr)) {
+                    score = inKeypadArea ? 60 : 20;
                 }
             }
-            CharSequence descCs = node.getContentDescription();
-            if (descCs != null && fallbackMatch == null) {
-                String desc = descCs.toString().trim();
-                if (desc.equals(dStr) || desc.startsWith(dStr + " ") || desc.startsWith(dStr + ",")) {
-                    fallbackMatch = node;
+            if (score == 0) {
+                CharSequence descCs = node.getContentDescription();
+                if (descCs != null) {
+                    String desc = descCs.toString().trim();
+                    if (desc.equals(dStr) || desc.startsWith(dStr + " ") || desc.startsWith(dStr + ",") || desc.startsWith(dStr + "\n")) {
+                        score = inKeypadArea ? 55 : 15;
+                    }
                 }
+            }
+
+            if (score <= 0) continue;
+            if (isSysUi) score += 25;
+            if (node.isClickable()) score += 12;
+            String cls = node.getClassName() != null ? node.getClassName().toString() : "";
+            if (cls.contains("Button") || cls.contains("NumPadKey") || cls.contains("Key")) {
+                score += 10;
+            }
+            if (inKeypadArea) score += 8;
+
+            if (score > bestScore) {
+                bestScore = score;
+                bestNode = node;
             }
         }
-        return fallbackMatch;
+        return bestNode;
     }
 
     private AccessibilityNodeInfo findLockConfirmNode(List<AccessibilityNodeInfo> nodes) {
+        Point screen = getRealScreenSize();
+        AccessibilityNodeInfo best = null;
+        int bestScore = -1;
+
         for (AccessibilityNodeInfo node : nodes) {
             if (node == null || !node.isVisibleToUser()) continue;
+            Rect bounds = new Rect();
+            node.getBoundsInScreen(bounds);
+            if (bounds.isEmpty() || bounds.width() < 8 || bounds.height() < 8) continue;
+
+            int score = 0;
             String resId = node.getViewIdResourceName();
             if (resId != null) {
                 String lower = resId.toLowerCase(Locale.US);
-                if (lower.contains("key_enter") || lower.contains("pin_ok") || lower.contains("ok_button")
-                    || lower.contains("confirm") || lower.endsWith("/enter") || lower.endsWith("/ok")) {
-                    return node;
+                if (lower.contains("key_enter") || lower.contains("klondike_enter") || lower.contains("pin_ok")
+                    || lower.contains("ok_button") || lower.contains("confirm") || lower.endsWith("/enter")
+                    || lower.endsWith("/ok") || lower.endsWith("/done")) {
+                    score = 100;
                 }
             }
-            CharSequence textCs = node.getText();
-            String t = textCs != null ? textCs.toString().trim().toLowerCase(Locale.US) : "";
-            CharSequence descCs = node.getContentDescription();
-            String d = descCs != null ? descCs.toString().trim().toLowerCase(Locale.US) : "";
-            if (t.equals("ok") || t.equals("tamam") || t.equals("enter") || t.equals("done")
-                || t.equals("bitti") || t.equals("ileri") || t.equals("next")
-                || d.contains("enter") || d.contains("tamam") || d.contains("confirm") || d.equals("ok")
-                || d.contains("done") || d.contains("onayla")) {
-                return node;
+            if (score == 0) {
+                CharSequence textCs = node.getText();
+                String t = textCs != null ? textCs.toString().trim().toLowerCase(Locale.US) : "";
+                CharSequence descCs = node.getContentDescription();
+                String d = descCs != null ? descCs.toString().trim().toLowerCase(Locale.US) : "";
+                if (t.equals("ok") || t.equals("tamam") || t.equals("enter") || t.equals("done")
+                    || t.equals("bitti") || t.equals("ileri") || t.equals("next") || t.equals("onayla")
+                    || t.equals("✓") || t.equals("✔") || t.equals("↵") || t.equals("→")
+                    || d.contains("enter") || d.contains("tamam") || d.contains("confirm") || d.equals("ok")
+                    || d.contains("done") || d.contains("onayla") || d.contains("giriş") || d.contains("giris")
+                    || d.contains("submit")) {
+                    score = 60;
+                }
+            }
+            if (score <= 0) continue;
+            if (bounds.centerY() >= screen.y * 0.25f) score += 15;
+            if (node.isClickable()) score += 10;
+            if (score > bestScore) {
+                bestScore = score;
+                best = node;
             }
         }
-        return null;
+        return best;
     }
 
     private AccessibilityNodeInfo findLockPasswordField(List<AccessibilityNodeInfo> nodes) {
         for (AccessibilityNodeInfo node : nodes) {
             if (node == null || !node.isVisibleToUser()) continue;
             String cls = node.getClassName() != null ? node.getClassName().toString() : "";
-            if ((node.isEditable() || cls.contains("EditText")) && (node.isPassword() || cls.contains("EditText"))) {
+            String resId = node.getViewIdResourceName();
+            String lowerId = resId != null ? resId.toLowerCase(Locale.US) : "";
+            if (lowerId.contains("passwordentry") || lowerId.contains("pinentry")
+                || ((node.isEditable() || cls.contains("EditText")) && (node.isPassword() || cls.contains("EditText")))) {
                 return node;
             }
         }
         return null;
     }
 
+    private void runUnlockPinPollAttempt(final KeyguardManager km, final String cleanPin, final int attempt) {
+        try {
+            if (km != null && !km.isKeyguardLocked()) {
+                return; // Already unlocked!
+            }
+            List<AccessibilityNodeInfo> nodes = collectAllAccessibleNodes();
+            boolean allDigits = true;
+            for (int i = 0; i < cleanPin.length(); i++) {
+                if (!Character.isDigit(cleanPin.charAt(i))) {
+                    allDigits = false;
+                    break;
+                }
+            }
+
+            AccessibilityNodeInfo firstDigitNode = allDigits && cleanPin.length() > 0
+                ? findKeypadDigitNode(nodes, cleanPin.charAt(0))
+                : null;
+            AccessibilityNodeInfo pwdField = findLockPasswordField(nodes);
+
+            // If keypad / password field is NOT on screen yet, swipe up and retry
+            if (firstDigitNode == null && pwdField == null) {
+                if (attempt == 0 || attempt == 2) {
+                    performSwipe(0.50f, 0.86f, 0.50f, 0.20f, 320);
+                }
+                if (attempt < 6) {
+                    mainHandler.postDelayed(() -> runUnlockPinPollAttempt(km, cleanPin, attempt + 1), 460L);
+                }
+                return;
+            }
+
+            // Alphanumeric password OR EditText when numeric keypad buttons aren't exposed
+            if ((!allDigits || firstDigitNode == null) && pwdField != null) {
+                try {
+                    pwdField.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                    Bundle args = new Bundle();
+                    args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, cleanPin);
+                    boolean textSet = pwdField.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                    if (textSet) {
+                        mainHandler.postDelayed(() -> {
+                            List<AccessibilityNodeInfo> latest = collectAllAccessibleNodes();
+                            AccessibilityNodeInfo confirm = findLockConfirmNode(latest);
+                            if (confirm != null) {
+                                tapKeyguardNode(confirm);
+                            }
+                        }, 260L);
+                        return;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+
+            // Numeric PIN keypad sequential physical tapping
+            if (allDigits && firstDigitNode != null) {
+                final long stepDelayMs = 230L;
+                for (int i = 0; i < cleanPin.length(); i++) {
+                    final char digit = cleanPin.charAt(i);
+                    mainHandler.postDelayed(() -> {
+                        List<AccessibilityNodeInfo> currentNodes = collectAllAccessibleNodes();
+                        AccessibilityNodeInfo keyNode = findKeypadDigitNode(currentNodes, digit);
+                        if (keyNode != null) {
+                            tapKeyguardNode(keyNode);
+                        }
+                    }, i * stepDelayMs);
+                }
+
+                // Tap Confirm / Enter / OK button if keyguard is still locked after entering all digits
+                long confirmDelay = cleanPin.length() * stepDelayMs + 280L;
+                mainHandler.postDelayed(() -> {
+                    try {
+                        if (km != null && !km.isKeyguardLocked()) return;
+                        List<AccessibilityNodeInfo> latest = collectAllAccessibleNodes();
+                        AccessibilityNodeInfo confirm = findLockConfirmNode(latest);
+                        if (confirm != null) {
+                            tapKeyguardNode(confirm);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }, confirmDelay);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     @SuppressWarnings("deprecation")
     private void performAutoUnlock(Context context, String pin) {
         try {
-            // 1. Wake screen immediately so keyguard is interactive
+            // 1. Wake screen immediately so keyguard becomes interactive
             PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
             if (pm != null) {
                 try {
                     PowerManager.WakeLock wl = pm.newWakeLock(
-                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                        PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
                         "AsafAir::UnlockWake"
                     );
-                    wl.acquire(5500L);
+                    wl.acquire(7000L);
                 } catch (Exception ignored) {
+                    try {
+                        PowerManager.WakeLock wl2 = pm.newWakeLock(
+                            PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                            "AsafAir::UnlockWake"
+                        );
+                        wl2.acquire(7000L);
+                    } catch (Exception ignored2) {
+                    }
                 }
             }
 
@@ -2105,78 +2358,16 @@ public class TouchAirAccessibilityService extends AccessibilityService {
                 return;
             }
 
-            // 2. Swipe up after display wakes to expose PIN keypad / password input
-            mainHandler.postDelayed(() -> performSwipe(0.50f, 0.85f, 0.50f, 0.24f, 280), 420L);
-
-            if (pin == null || pin.isEmpty()) {
+            final String cleanPin = pin != null ? pin.trim() : "";
+            if (cleanPin.isEmpty()) {
+                // Still swipe up to reveal lock screen if user hasn't set a PIN yet
+                mainHandler.postDelayed(() -> performSwipe(0.50f, 0.86f, 0.50f, 0.20f, 320), 460L);
                 return;
             }
 
-            // 3. Enter PIN digits sequentially OR populate password field once keypad appears
-            final String cleanPin = pin.trim();
-            mainHandler.postDelayed(() -> {
-                List<AccessibilityNodeInfo> nodes = collectAllAccessibleNodes();
-                boolean allDigits = true;
-                for (int i = 0; i < cleanPin.length(); i++) {
-                    if (!Character.isDigit(cleanPin.charAt(i))) {
-                        allDigits = false;
-                        break;
-                    }
-                }
-
-                AccessibilityNodeInfo firstDigitNode = allDigits && cleanPin.length() > 0
-                    ? findKeypadDigitNode(nodes, cleanPin.charAt(0))
-                    : null;
-
-                // Password / alphanumeric fallback when EditText is present and keypad digits aren't matched
-                if (!allDigits || firstDigitNode == null) {
-                    AccessibilityNodeInfo pwdField = findLockPasswordField(nodes);
-                    if (pwdField != null) {
-                        try {
-                            pwdField.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
-                            Bundle args = new Bundle();
-                            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, cleanPin);
-                            pwdField.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
-                            mainHandler.postDelayed(() -> {
-                                List<AccessibilityNodeInfo> latest = collectAllAccessibleNodes();
-                                AccessibilityNodeInfo confirm = findLockConfirmNode(latest);
-                                if (confirm != null) {
-                                    clickOrTapNode(confirm);
-                                }
-                            }, 240L);
-                        } catch (Exception ignored) {
-                        }
-                        return;
-                    }
-                }
-
-                // Numeric PIN keypad sequential tapping
-                final long stepDelayMs = 185L;
-                for (int i = 0; i < cleanPin.length(); i++) {
-                    final char digit = cleanPin.charAt(i);
-                    mainHandler.postDelayed(() -> {
-                        List<AccessibilityNodeInfo> currentNodes = collectAllAccessibleNodes();
-                        AccessibilityNodeInfo keyNode = findKeypadDigitNode(currentNodes, digit);
-                        if (keyNode != null) {
-                            clickOrTapNode(keyNode);
-                        }
-                    }, i * stepDelayMs);
-                }
-
-                // Tap Confirm / Enter key if keyguard is still locked after last digit
-                long confirmDelay = cleanPin.length() * stepDelayMs + 240L;
-                mainHandler.postDelayed(() -> {
-                    try {
-                        if (km != null && !km.isKeyguardLocked()) return;
-                        List<AccessibilityNodeInfo> latest = collectAllAccessibleNodes();
-                        AccessibilityNodeInfo confirm = findLockConfirmNode(latest);
-                        if (confirm != null) {
-                            clickOrTapNode(confirm);
-                        }
-                    } catch (Exception ignored) {
-                    }
-                }, confirmDelay);
-            }, 1150L);
+            // 2. Smart polling state machine: checks if PIN pad is already visible before swiping,
+            // swipes up cleanly if still on clock screen, retries up to 6 times, and taps digits physically!
+            mainHandler.postDelayed(() -> runUnlockPinPollAttempt(km, cleanPin, 0), 480L);
         } catch (Exception ignored) {
         }
     }
@@ -2568,6 +2759,7 @@ public class TouchAirLanTransport {
 
     private final Context appContext;
     private final Listener listener;
+    private volatile long lastWebViewCursorSyncMs = 0L;
     private final ExecutorService sendExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "AsafAir-LanSend");
         t.setDaemon(true);
@@ -2786,6 +2978,11 @@ public class TouchAirLanTransport {
         new Thread(() -> {
             PeerConnection peer = null;
             try {
+                try {
+                    sock.setTcpNoDelay(true);
+                    sock.setKeepAlive(true);
+                } catch (Exception ignored) {
+                }
                 peer = new PeerConnection(sock);
                 serverPeers.add(peer);
                 BufferedReader reader = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
@@ -2914,12 +3111,28 @@ public class TouchAirLanTransport {
                     break;
             }
 
-            msg.put("senderId", peer.id);
-            String enriched = msg.toString();
-            listener.onMessage(enriched);
-            for (PeerConnection other : serverPeers) {
-                if (!other.id.equals(peer.id)) {
-                    other.sendLine(enriched);
+            // High-frequency cursor & scroll packets are already executed natively on Android above;
+            // throttle WebView JS bridge echo to 4Hz so Tablet WebView never burns CPU on 60Hz Base64 evals!
+            boolean isHighFreqMove = "cursor:delta".equals(type)
+                || "cursor:absolute".equals(type)
+                || "cursor:scroll".equals(type);
+            long nowMs = System.currentTimeMillis();
+            boolean shouldNotifyWebView = !isHighFreqMove || (nowMs - lastWebViewCursorSyncMs >= 250L);
+            if (shouldNotifyWebView || serverPeers.size() > 1) {
+                msg.put("senderId", peer.id);
+                String enriched = msg.toString();
+                if (shouldNotifyWebView) {
+                    if (isHighFreqMove) {
+                        lastWebViewCursorSyncMs = nowMs;
+                    }
+                    listener.onMessage(enriched);
+                }
+                if (serverPeers.size() > 1) {
+                    for (PeerConnection other : serverPeers) {
+                        if (!other.id.equals(peer.id)) {
+                            other.sendLine(enriched);
+                        }
+                    }
                 }
             }
         } catch (Exception ignored) {
@@ -4173,7 +4386,7 @@ import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
     private static final int REQ_POST_NOTIFICATIONS = 9012;
-    private static final long BG_CAMERA_TICK_MS = 45L;
+    private static final long BG_CAMERA_TICK_MS = 33L;
     private TouchAirLanTransport lanTransport;
     private AsafAirUpdater apkUpdater;
     private volatile boolean backgroundKeepAlive = true;

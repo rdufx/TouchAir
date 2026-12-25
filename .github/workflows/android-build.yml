@@ -121,14 +121,18 @@ jobs:
 
           npx cap --version
 
-      - name: Build web assets and bundle local MediaPipe WASM
+      - name: Build web assets and bundle local MediaPipe WASM + offline hand model
         shell: bash
         run: |
           set -euo pipefail
           npm run build
           test -f dist/index.html
           test -d dist/mediapipe/wasm
-          echo "Web assets and MediaPipe WASM verified."
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" \
+            -o dist/mediapipe/hand_landmarker.task
+          test -s dist/mediapipe/hand_landmarker.task
+          echo "Web assets, MediaPipe WASM, and offline hand_landmarker.task model verified."
 
       - name: Add, sync, and configure Capacitor Android project
         shell: bash

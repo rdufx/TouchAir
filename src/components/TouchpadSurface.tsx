@@ -1,44 +1,75 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  Keyboard,
-  Lock,
-  Send,
-  SlidersHorizontal,
-  Unlock,
-} from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Keyboard, Lock, MousePointerClick, PenTool, ScrollText, Send, SlidersHorizontal, Unlock } from 'lucide-react';
 import { triggerHaptic } from '../lib/storage';
 import {
   getActionDefinition,
-  TOUCH_GESTURES,
   type ActionId,
   type AppSettings,
   type InputSource,
+  type PointerAccelerationMode,
   type TouchGestureId,
+  type TouchpadSettings,
 } from '../types/control';
 
 interface TouchpadSurfaceProps {
   settings: AppSettings;
   onCursorDelta: (dx: number, dy: number, source: InputSource) => void;
-  onPointerStateChange: (state: 'down' | 'up', x: number | undefined, y: number | undefined, source: InputSource) => void;
+  onPointerStateChange: (
+    state: 'down' | 'up',
+    x: number | undefined,
+    y: number | undefined,
+    source: InputSource
+  ) => void;
   onScroll: (dx: number, dy: number) => void;
   onTriggerAction: (action: ActionId, source: InputSource, gestureLabel: string) => void;
   onSendText: (text: string) => void;
   onOpenSettings: () => void;
+  onUpdateTouchpadSettings?: (patch: Partial<TouchpadSettings>) => void;
 }
 
 interface ActivePointer {
   id: number;
-  x: number;
-  y: number;
   startX: number;
   startY: number;
+  lastX: number;
+  lastY: number;
+  lastTs: number;
+  startRelX: number;
+  startRelY: number;
 }
 
-const TOUCH_GESTURE_LABEL_MAP = Object.fromEntries(
-  TOUCH_GESTURES.map((g) => [g.id, g.label])
-) as Record<TouchGestureId, string>;
+interface TouchRipple {
+  id: number;
+  x: number;
+  y: number;
+}
 
-export function TouchpadSurface({
+type ActiveDragSource = 'tap_drag' | 'two_finger_draw' | 'three_finger_drag' | 'left_button' | 'drag_lock' | null;
+type TwoFingerSubMode = 'undecided' | 'scroll' | 'pinch' | 'draw';
+type ScrollAxisLock = 'none' | 'x' | 'y' | 'free';
+
+function computePointerAcceleration(speedPxPerMs: number, mode: PointerAccelerationMode): number {
+  if (mode === 'off') return 1.0;
+  if (mode === 'precision') {
+    if (speedPxPerMs < 0.22) {
+      return 0.65 + (speedPxPerMs / 0.22) * 0.35;
+    }
+    if (speedPxPerMs < 0.95) {
+      return 1.0 + ((speedPxPerMs - 0.22) / 0.73) * 1.08;
+    }
+    return Math.min(3.65, 2.08 + Math.pow(speedPxPerMs - 0.95, 0.86) * 1.15);
+  }
+  // 'balanced' — MacBook / precision laptop S-curve
+  if (speedPxPerMs < 0.28) {
+    return 0.58 + (speedPxPerMs / 0.28) * 0.42;
+  }
+  if (speedPxPerMs < 1.1) {
+    return 1.0 + ((speedPxPerMs - 0.28) / 0.82) * 0.88;
+  }
+  return Math.min(3.15, 1.88 + Math.pow(speedPxPerMs - 1.1, 0.82) * 0.95);
+}
+
+export const TouchpadSurface = React.memo(function TouchpadSurface({
   settings,
   onCursorDelta,
   onPointerStateChange,
@@ -46,661 +77,1170 @@ export function TouchpadSurface({
   onTriggerAction,
   onSendText,
   onOpenSettings,
+  onUpdateTouchpadSettings,
 }: TouchpadSurfaceProps) {
-  const surfaceRef = useRef<HTMLDivElement | null>(null);
+  const padRef = useRef<HTMLDivElement | null>(null);
   const pointersRef = useRef<Map<number, ActivePointer>>(new Map());
-  const gestureStateRef = useRef<{
-    startTs: number;
-    twoFingerStartTs: number;
+  const ignoredPointersRef = useRef<Set<number>>(new Set());
+
+  const gestureSessionRef = useRef<{
     maxFingers: number;
+    startTime: number;
+    swipeTriggered: boolean;
     totalTravel: number;
-    singleStartX: number;
-    singleStartY: number;
-    singleMaxDisp: number;
-    singleMoveArmed: boolean;
-    twoFingerStartCentroidX: number;
-    twoFingerStartCentroidY: number;
-    twoFingerMaxDisp: number;
-    twoFingerDrawing: boolean;
-    gestureFired: boolean;
-    initialPinchDist: number | null;
     centroidStartX: number;
     centroidStartY: number;
-    lastCentroidX: number;
-    lastCentroidY: number;
+    centroidLastX: number;
+    centroidLastY: number;
+    centroidLastTs: number;
+    pinchAnchorDist: number;
+    pinchInitialDist: number;
+    twoFingerSubMode: TwoFingerSubMode;
+    scrollAxisLock: ScrollAxisLock;
+    scrollAccumX: number;
+    scrollAccumY: number;
+    edgeScrollActive: boolean;
+    startedInRightClickCorner: boolean;
+    tapDragArmed: boolean;
+    twoFingerTravelAfterStart: number;
+    threeFingerDragEngaged: boolean;
   }>({
-    startTs: 0,
-    twoFingerStartTs: 0,
     maxFingers: 0,
+    startTime: 0,
+    swipeTriggered: false,
     totalTravel: 0,
-    singleStartX: 0,
-    singleStartY: 0,
-    singleMaxDisp: 0,
-    singleMoveArmed: false,
-    twoFingerStartCentroidX: 0,
-    twoFingerStartCentroidY: 0,
-    twoFingerMaxDisp: 0,
-    twoFingerDrawing: false,
-    gestureFired: false,
-    initialPinchDist: null,
     centroidStartX: 0,
     centroidStartY: 0,
-    lastCentroidX: 0,
-    lastCentroidY: 0,
+    centroidLastX: 0,
+    centroidLastY: 0,
+    centroidLastTs: 0,
+    pinchAnchorDist: 0,
+    pinchInitialDist: 0,
+    twoFingerSubMode: 'undecided',
+    scrollAxisLock: 'none',
+    scrollAccumX: 0,
+    scrollAccumY: 0,
+    edgeScrollActive: false,
+    startedInRightClickCorner: false,
+    tapDragArmed: false,
+    twoFingerTravelAfterStart: 0,
+    threeFingerDragEngaged: false,
   });
 
-  const [visualPointers, setVisualPointers] = useState<Array<{ id: number; x: number; y: number }>>([]);
-  const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
-  const [dragLocked, setDragLocked] = useState(false);
-  const [twoFingerDrawing, setTwoFingerDrawing] = useState(false);
-  const [keyboardOpen, setKeyboardOpen] = useState(false);
-  const [keyboardText, setKeyboardText] = useState('');
-  const feedbackTimerRef = useRef<number | null>(null);
-  const twoFingerHoldTimerRef = useRef<number | null>(null);
-  const lastTap2TsRef = useRef<number>(0);
-  const pendingDeltaRef = useRef<{ dx: number; dy: number; rafId: number | null }>({
-    dx: 0,
-    dy: 0,
-    rafId: null,
-  });
-  const onPointerStateRef = useRef(onPointerStateChange);
-  onPointerStateRef.current = onPointerStateChange;
+  // Double-tap-and-drag + continuation state
+  const lastSingleTapRef = useRef<{ ts: number; x: number; y: number } | null>(null);
+  const tapDragHoldTimerRef = useRef<number | null>(null);
+  const dragContinueTimerRef = useRef<number | null>(null);
+  const dragContinuePendingRef = useRef<boolean>(false);
 
-  const clearTwoFingerHoldTimer = useCallback(() => {
-    if (twoFingerHoldTimerRef.current !== null) {
-      window.clearTimeout(twoFingerHoldTimerRef.current);
-      twoFingerHoldTimerRef.current = null;
-    }
+  // Active pointer-down source tracking (ensures pointer:up is ALWAYS paired cleanly)
+  const activeDragSourceRef = useRef<ActiveDragSource>(null);
+
+  // Physical bottom Left mouse button hold-to-drag state
+  const leftBtnPressedRef = useRef<boolean>(false);
+  const leftBtnPointerIdRef = useRef<number | null>(null);
+  const leftBtnHoldTimerRef = useRef<number | null>(null);
+
+  // Kinetic scroll momentum state
+  const scrollVelRef = useRef<{ vx: number; vy: number; lastTs: number }>({ vx: 0, vy: 0, lastTs: 0 });
+  const inertiaRafRef = useRef<number | null>(null);
+  const inertiaLastFrameRef = useRef<number>(0);
+
+  // rAF batched cursor delta accumulator (prevents excess network/bridge messages on 120Hz phones)
+  const pendingDeltaRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+  const deltaRafRef = useRef<number | null>(null);
+
+  // UI feedback states (only updated on state transitions, never 60Hz cursor moves)
+  const [ripples, setRipples] = useState<TouchRipple[]>([]);
+  const [fingerCount, setFingerCount] = useState(0);
+  const [hudLabel, setHudLabel] = useState<string>('');
+  const [activeDragUi, setActiveDragUi] = useState<ActiveDragSource>(null);
+  const [edgeScrollUi, setEdgeScrollUi] = useState(false);
+  const [inertiaActiveUi, setInertiaActiveUi] = useState(false);
+  const [leftButtonDownUi, setLeftButtonDownUi] = useState(false);
+  const [showKeyboard, setShowKeyboard] = useState(false);
+  const [textDraft, setTextDraft] = useState('');
+  const hudTimerRef = useRef<number | null>(null);
+
+  const tp = settings.touchpad;
+
+  const flashHud = useCallback((label: string, durationMs = 1050) => {
+    setHudLabel(label);
+    if (hudTimerRef.current) window.clearTimeout(hudTimerRef.current);
+    hudTimerRef.current = window.setTimeout(() => {
+      setHudLabel('');
+      hudTimerRef.current = null;
+    }, durationMs);
   }, []);
 
-  const flushPendingCursorDelta = useCallback(() => {
-    const pending = pendingDeltaRef.current;
-    if (pending.rafId !== null) {
-      window.cancelAnimationFrame(pending.rafId);
-      pending.rafId = null;
+  const stopScrollInertia = useCallback(() => {
+    if (inertiaRafRef.current !== null) {
+      window.cancelAnimationFrame(inertiaRafRef.current);
+      inertiaRafRef.current = null;
     }
-    const sendDx = pending.dx;
-    const sendDy = pending.dy;
-    pending.dx = 0;
-    pending.dy = 0;
-    if (Math.abs(sendDx) > 0.05 || Math.abs(sendDy) > 0.05) {
-      onCursorDelta(sendDx, sendDy, 'touchpad');
+    scrollVelRef.current.vx = 0;
+    scrollVelRef.current.vy = 0;
+    setInertiaActiveUi(false);
+  }, []);
+
+  const clearTapDragTimers = useCallback(() => {
+    if (tapDragHoldTimerRef.current !== null) {
+      window.clearTimeout(tapDragHoldTimerRef.current);
+      tapDragHoldTimerRef.current = null;
     }
-  }, [onCursorDelta]);
+    if (dragContinueTimerRef.current !== null) {
+      window.clearTimeout(dragContinueTimerRef.current);
+      dragContinueTimerRef.current = null;
+    }
+    dragContinuePendingRef.current = false;
+  }, []);
 
-  const engageTwoFingerDraw = useCallback(() => {
-    const gs = gestureStateRef.current;
-    if (gs.twoFingerDrawing || gs.gestureFired || pointersRef.current.size !== 2) return;
-    clearTwoFingerHoldTimer();
-    flushPendingCursorDelta();
-    gs.twoFingerDrawing = true;
-    setTwoFingerDrawing(true);
-    triggerHaptic(settings.touchpad.hapticFeedback, 10);
-    onPointerStateRef.current('down', undefined, undefined, 'touchpad');
-  }, [clearTwoFingerHoldTimer, flushPendingCursorDelta, settings.touchpad.hapticFeedback]);
-
-  const endTwoFingerDrawIfActive = useCallback(() => {
-    clearTwoFingerHoldTimer();
-    const gs = gestureStateRef.current;
-    if (!gs.twoFingerDrawing) return;
-    flushPendingCursorDelta();
-    gs.twoFingerDrawing = false;
-    setTwoFingerDrawing(false);
-    onPointerStateRef.current('up', undefined, undefined, 'touchpad');
-  }, [clearTwoFingerHoldTimer, flushPendingCursorDelta]);
-
-  useEffect(() => {
-    return () => {
-      clearTwoFingerHoldTimer();
-      endTwoFingerDrawIfActive();
-      if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
-      if (pendingDeltaRef.current.rafId !== null) {
-        window.cancelAnimationFrame(pendingDeltaRef.current.rafId);
+  const engageDrag = useCallback(
+    (source: Exclude<ActiveDragSource, null>, label: string, hapticMs = 14) => {
+      if (activeDragSourceRef.current === source) return;
+      if (activeDragSourceRef.current === null) {
+        onPointerStateChange('down', undefined, undefined, 'touchpad');
       }
-    };
-  }, [clearTwoFingerHoldTimer, endTwoFingerDrawIfActive]);
+      activeDragSourceRef.current = source;
+      setActiveDragUi(source);
+      if (hapticMs > 0) {
+        triggerHaptic(tp.hapticFeedback, hapticMs);
+      }
+      if (label) {
+        flashHud(label, 1200);
+      }
+    },
+    [flashHud, onPointerStateChange, tp.hapticFeedback]
+  );
+
+  const releaseDrag = useCallback(
+    (expectedSource?: ActiveDragSource, silent = false) => {
+      if (expectedSource && activeDragSourceRef.current !== expectedSource) return;
+      if (activeDragSourceRef.current !== null) {
+        onPointerStateChange('up', undefined, undefined, 'touchpad');
+        activeDragSourceRef.current = null;
+        setActiveDragUi(null);
+        if (!silent) {
+          triggerHaptic(tp.hapticFeedback, 8);
+        }
+      }
+      dragContinuePendingRef.current = false;
+      if (dragContinueTimerRef.current !== null) {
+        window.clearTimeout(dragContinueTimerRef.current);
+        dragContinueTimerRef.current = null;
+      }
+    },
+    [onPointerStateChange, tp.hapticFeedback]
+  );
 
   const queueCursorDelta = useCallback(
     (dx: number, dy: number) => {
-      const pending = pendingDeltaRef.current;
-      pending.dx += dx;
-      pending.dy += dy;
-      if (pending.rafId === null) {
-        pending.rafId = window.requestAnimationFrame(() => {
-          const sendDx = pending.dx;
-          const sendDy = pending.dy;
-          pending.dx = 0;
-          pending.dy = 0;
-          pending.rafId = null;
-          if (Math.abs(sendDx) > 0.05 || Math.abs(sendDy) > 0.05) {
-            onCursorDelta(sendDx, sendDy, 'touchpad');
-          }
-        });
-      }
+      pendingDeltaRef.current.dx += dx;
+      pendingDeltaRef.current.dy += dy;
+      if (deltaRafRef.current !== null) return;
+      deltaRafRef.current = window.requestAnimationFrame(() => {
+        deltaRafRef.current = null;
+        const { dx: outDx, dy: outDy } = pendingDeltaRef.current;
+        pendingDeltaRef.current.dx = 0;
+        pendingDeltaRef.current.dy = 0;
+        if (Math.abs(outDx) > 0.00005 || Math.abs(outDy) > 0.00005) {
+          onCursorDelta(outDx, outDy, 'touchpad');
+        }
+      });
     },
     [onCursorDelta]
   );
 
-  const showFeedback = useCallback((text: string) => {
-    setFeedbackBanner(text);
-    if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
-    feedbackTimerRef.current = window.setTimeout(() => {
-      setFeedbackBanner(null);
-    }, 1400);
-  }, []);
+  const startScrollInertia = useCallback(() => {
+    if (!tp.scrollInertia) return;
+    const now = performance.now();
+    // Only coast if the last scroll movement happened within the last 85ms (a genuine flick, not a paused release)
+    if (now - scrollVelRef.current.lastTs > 85) {
+      scrollVelRef.current.vx = 0;
+      scrollVelRef.current.vy = 0;
+      return;
+    }
+    const speed = Math.hypot(scrollVelRef.current.vx, scrollVelRef.current.vy);
+    if (speed < 1.35) {
+      scrollVelRef.current.vx = 0;
+      scrollVelRef.current.vy = 0;
+      return;
+    }
 
-  const fireTouchGesture = useCallback(
-    (gestureId: TouchGestureId) => {
-      const actionId = settings.touchMappings[gestureId];
-      if (!actionId || actionId === 'none') return;
-      const gestureLabel = TOUCH_GESTURE_LABEL_MAP[gestureId];
-      const actionDef = getActionDefinition(actionId);
-      const displayAction = actionId === 'custom_shortcut' ? settings.customShortcutLabel : actionDef.label;
+    // Clamp peak coast velocity for natural control
+    const maxCoast = 38;
+    if (speed > maxCoast) {
+      const scale = maxCoast / speed;
+      scrollVelRef.current.vx *= scale;
+      scrollVelRef.current.vy *= scale;
+    }
 
-      if (actionId === 'drag_lock') {
-        setDragLocked((prev) => !prev);
+    setInertiaActiveUi(true);
+    inertiaLastFrameRef.current = now;
+
+    const tick = (frameTs: number) => {
+      const dt = Math.max(8, Math.min(40, frameTs - inertiaLastFrameRef.current));
+      inertiaLastFrameRef.current = frameTs;
+
+      const dtFactor = dt / 16.67;
+      const stepX = scrollVelRef.current.vx * dtFactor;
+      const stepY = scrollVelRef.current.vy * dtFactor;
+
+      if (Math.abs(stepX) > 0.25 || Math.abs(stepY) > 0.25) {
+        onScroll(stepX, stepY);
       }
-      if (gestureId === 'tap_2') {
-        lastTap2TsRef.current = performance.now();
+
+      // Exponential laptop trackpad friction curve
+      const decay = Math.pow(0.905, dtFactor);
+      scrollVelRef.current.vx *= decay;
+      scrollVelRef.current.vy *= decay;
+
+      if (Math.hypot(scrollVelRef.current.vx, scrollVelRef.current.vy) < 0.35) {
+        inertiaRafRef.current = null;
+        scrollVelRef.current.vx = 0;
+        scrollVelRef.current.vy = 0;
+        setInertiaActiveUi(false);
+        return;
       }
-      triggerHaptic(settings.touchpad.hapticFeedback, gestureId.startsWith('tap_') ? 12 : [14, 24, 14]);
-      showFeedback(`${gestureLabel} → ${displayAction}`);
-      onTriggerAction(actionId, 'touchpad', gestureLabel);
+
+      inertiaRafRef.current = window.requestAnimationFrame(tick);
+    };
+
+    if (inertiaRafRef.current !== null) {
+      window.cancelAnimationFrame(inertiaRafRef.current);
+    }
+    inertiaRafRef.current = window.requestAnimationFrame(tick);
+  }, [onScroll, tp.scrollInertia]);
+
+  // Cleanup timers, rAF loops, and active pointer press on unmount
+  useEffect(() => {
+    return () => {
+      stopScrollInertia();
+      clearTapDragTimers();
+      if (hudTimerRef.current) window.clearTimeout(hudTimerRef.current);
+      if (leftBtnHoldTimerRef.current) window.clearTimeout(leftBtnHoldTimerRef.current);
+      if (deltaRafRef.current !== null) window.cancelAnimationFrame(deltaRafRef.current);
+      if (activeDragSourceRef.current !== null) {
+        onPointerStateChange('up', undefined, undefined, 'touchpad');
+        activeDragSourceRef.current = null;
+      }
+    };
+  }, [clearTapDragTimers, onPointerStateChange, stopScrollInertia]);
+
+  const fireGesture = useCallback(
+    (gestureId: TouchGestureId, labelOverride?: string) => {
+      const action = settings.touchMappings[gestureId];
+      if (!action || action === 'none') return;
+      const def = getActionDefinition(action);
+      triggerHaptic(tp.hapticFeedback, gestureId.startsWith('swipe') ? [10, 18, 12] : 14);
+      flashHud(labelOverride ?? def.label);
+      onTriggerAction(action, 'touchpad', labelOverride ?? def.label);
     },
-    [settings.touchMappings, settings.touchpad.hapticFeedback, settings.customShortcutLabel, onTriggerAction, showFeedback]
+    [flashHud, onTriggerAction, settings.touchMappings, tp.hapticFeedback]
   );
 
-  const getCentroid = (map: Map<number, ActivePointer>) => {
+  const syncRipples = useCallback(() => {
+    const pad = padRef.current;
+    if (!pad) return;
+    const rect = pad.getBoundingClientRect();
+    const list: TouchRipple[] = [];
+    pointersRef.current.forEach((p) => {
+      list.push({
+        id: p.id,
+        x: p.lastX - rect.left,
+        y: p.lastY - rect.top,
+      });
+    });
+    setRipples(tp.showTouchRipples ? list : []);
+    setFingerCount(pointersRef.current.size);
+  }, [tp.showTouchRipples]);
+
+  const computeCentroid = () => {
+    const pts = Array.from(pointersRef.current.values());
+    if (pts.length === 0) return { x: 0, y: 0 };
     let sx = 0;
     let sy = 0;
-    for (const p of map.values()) {
-      sx += p.x;
-      sy += p.y;
+    for (const p of pts) {
+      sx += p.lastX;
+      sy += p.lastY;
     }
-    const count = Math.max(1, map.size);
-    return { x: sx / count, y: sy / count };
+    return { x: sx / pts.length, y: sy / pts.length };
   };
 
-  const getPinchDistance = (map: Map<number, ActivePointer>): number | null => {
-    if (map.size !== 2) return null;
-    const pts = Array.from(map.values());
-    return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+  const computeTwoFingerDistance = () => {
+    const pts = Array.from(pointersRef.current.values());
+    if (pts.length < 2) return 0;
+    return Math.hypot(pts[0].lastX - pts[1].lastX, pts[0].lastY - pts[1].lastY);
   };
 
-  const syncVisualPointers = () => {
-    const rect = surfaceRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    setVisualPointers(
-      Array.from(pointersRef.current.values()).map((p) => ({
-        id: p.id,
-        x: p.x - rect.left,
-        y: p.y - rect.top,
-      }))
-    );
+  const scaleRawDeltaToCursor = (rawDx: number, rawDy: number, dtMs: number) => {
+    const pad = padRef.current;
+    const rect = pad?.getBoundingClientRect();
+    const width = Math.max(260, rect?.width ?? 360);
+    const height = Math.max(220, Math.min(rect?.height ?? 320, width * 0.68));
+    const rawDist = Math.hypot(rawDx, rawDy);
+    // Micro-jitter deadzone prevents sub-pixel wobble while finger rests on glass
+    if (rawDist < 0.35) return { dx: 0, dy: 0 };
+
+    const safeDt = Math.max(4, Math.min(42, dtMs));
+    const speedPxPerMs = rawDist / safeDt;
+    const accel = computePointerAcceleration(speedPxPerMs, tp.pointerAcceleration ?? 'balanced');
+    const mult = tp.sensitivity * accel;
+    return {
+      dx: (rawDx * mult) / width,
+      dy: (rawDy * mult) / height,
+    };
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
-    const map = pointersRef.current;
-    const now = performance.now();
-
-    if (map.size === 0) {
-      clearTwoFingerHoldTimer();
-      gestureStateRef.current = {
-        startTs: now,
-        twoFingerStartTs: 0,
-        maxFingers: 1,
-        totalTravel: 0,
-        singleStartX: e.clientX,
-        singleStartY: e.clientY,
-        singleMaxDisp: 0,
-        singleMoveArmed: false,
-        twoFingerStartCentroidX: e.clientX,
-        twoFingerStartCentroidY: e.clientY,
-        twoFingerMaxDisp: 0,
-        twoFingerDrawing: false,
-        gestureFired: false,
-        initialPinchDist: null,
-        centroidStartX: e.clientX,
-        centroidStartY: e.clientY,
-        lastCentroidX: e.clientX,
-        lastCentroidY: e.clientY,
-      };
+    const target = e.target as HTMLElement;
+    if (target.closest('button') || target.closest('input') || target.closest('textarea')) {
+      return;
     }
 
-    map.set(e.pointerId, {
+    const pad = padRef.current;
+    if (!pad) return;
+    const rect = pad.getBoundingClientRect();
+    const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
+
+    // Palm rejection: ignore oversized capacitive contacts (palm / heel of hand)
+    if (tp.palmRejection && e.pointerType === 'touch') {
+      const contactW = e.width || 0;
+      const contactH = e.height || 0;
+      const isPalmSize = contactW > 44 || contactH > 44 || contactW * contactH > 1650;
+      const isAccidentalOuterEdgeRest =
+        pointersRef.current.size >= 1 &&
+        (relY > 0.92 && (relX < 0.08 || relX > 0.92)) &&
+        (contactW > 26 || contactH > 26);
+      if (isPalmSize || isAccidentalOuterEdgeRest) {
+        ignoredPointersRef.current.add(e.pointerId);
+        return;
+      }
+    }
+
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+
+    // Real laptop behavior: touching the trackpad immediately halts kinetic scroll inertia
+    stopScrollInertia();
+
+    const now = performance.now();
+    pointersRef.current.set(e.pointerId, {
       id: e.pointerId,
-      x: e.clientX,
-      y: e.clientY,
       startX: e.clientX,
       startY: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      lastTs: now,
+      startRelX: relX,
+      startRelY: relY,
     });
 
-    const gs = gestureStateRef.current;
-    gs.maxFingers = Math.max(gs.maxFingers, map.size);
+    const count = pointersRef.current.size;
+    const session = gestureSessionRef.current;
 
-    // If a 3rd finger joins mid-draw, cleanly lift held touch first
-    if (map.size >= 3) {
-      clearTwoFingerHoldTimer();
-      if (gs.twoFingerDrawing) {
-        endTwoFingerDrawIfActive();
+    // If user is holding the physical bottom Left mouse button while placing a finger on the glass,
+    // engage two-handed laptop click-and-drag immediately!
+    if (leftBtnPressedRef.current && activeDragSourceRef.current !== 'left_button') {
+      if (leftBtnHoldTimerRef.current !== null) {
+        window.clearTimeout(leftBtnHoldTimerRef.current);
+        leftBtnHoldTimerRef.current = null;
       }
+      engageDrag('left_button', 'Sürükle & Bırak (Sol Tuş)', 12);
     }
 
-    const centroid = getCentroid(map);
-    gs.centroidStartX = centroid.x;
-    gs.centroidStartY = centroid.y;
-    gs.lastCentroidX = centroid.x;
-    gs.lastCentroidY = centroid.y;
+    if (count === 1) {
+      session.maxFingers = 1;
+      session.startTime = now;
+      session.swipeTriggered = false;
+      session.totalTravel = 0;
+      session.twoFingerSubMode = 'undecided';
+      session.scrollAxisLock = 'none';
+      session.scrollAccumX = 0;
+      session.scrollAccumY = 0;
+      session.twoFingerTravelAfterStart = 0;
+      session.threeFingerDragEngaged = false;
+      session.tapDragArmed = false;
 
-    if (map.size === 2) {
-      // Drop any queued single-finger micro-nudge from the 20-50ms gap before finger 2 landed
-      pendingDeltaRef.current.dx = 0;
-      pendingDeltaRef.current.dy = 0;
-      gs.twoFingerStartTs = now;
-      gs.twoFingerStartCentroidX = centroid.x;
-      gs.twoFingerStartCentroidY = centroid.y;
-      gs.twoFingerMaxDisp = 0;
-      gs.initialPinchDist = getPinchDistance(map);
+      // Edge Scroll zone (rightmost 11% strip when enabled)
+      session.edgeScrollActive = Boolean(tp.edgeScroll && relX >= 0.89 && activeDragSourceRef.current === null);
+      if (session.edgeScrollActive) {
+        setEdgeScrollUi(true);
+      }
 
-      // Stationary 2-finger press-and-hold (380ms) still activates draw/hold,
-      // while any normal 2-finger tap (< 360ms) fires tap_2 cleanly without interference!
-      clearTwoFingerHoldTimer();
-      if ((settings.touchpad.twoFingerDrawMode ?? true) && !gs.gestureFired && !gs.twoFingerDrawing) {
-        twoFingerHoldTimerRef.current = window.setTimeout(() => {
-          twoFingerHoldTimerRef.current = null;
-          if (pointersRef.current.size === 2 && !gestureStateRef.current.gestureFired) {
-            engageTwoFingerDraw();
+      // Bottom-Right Corner physical right-click zone
+      session.startedInRightClickCorner = Boolean(
+        tp.bottomRightClickZone && relX >= 0.68 && relY >= 0.72 && activeDragSourceRef.current === null
+      );
+
+      // Case A: User is resuming a tap-and-drag across the touchpad edge (Drag Lock Continuation)
+      if (dragContinuePendingRef.current && activeDragSourceRef.current === 'tap_drag') {
+        if (dragContinueTimerRef.current !== null) {
+          window.clearTimeout(dragContinueTimerRef.current);
+          dragContinueTimerRef.current = null;
+        }
+        dragContinuePendingRef.current = false;
+        flashHud('Sürükleme devam ediyor', 700);
+      }
+      // Case B: Second tap within 275ms of a crisp 1-finger tap → arm Double-Tap & Drag
+      else if (
+        tp.tapAndDrag &&
+        activeDragSourceRef.current === null &&
+        !session.startedInRightClickCorner &&
+        !session.edgeScrollActive &&
+        lastSingleTapRef.current !== null &&
+        now - lastSingleTapRef.current.ts <= 275 &&
+        Math.hypot(e.clientX - lastSingleTapRef.current.x, e.clientY - lastSingleTapRef.current.y) <= 52
+      ) {
+        session.tapDragArmed = true;
+        if (tapDragHoldTimerRef.current !== null) {
+          window.clearTimeout(tapDragHoldTimerRef.current);
+        }
+        tapDragHoldTimerRef.current = window.setTimeout(() => {
+          tapDragHoldTimerRef.current = null;
+          if (
+            pointersRef.current.size === 1 &&
+            gestureSessionRef.current.tapDragArmed &&
+            activeDragSourceRef.current === null
+          ) {
+            engageDrag('tap_drag', 'Çift Dokun & Sürükle', 14);
           }
-        }, 380);
+        }, 145);
+      }
+    } else {
+      // Multi-finger touch cancels single-finger tap-drag arming & edge scroll
+      if (tapDragHoldTimerRef.current !== null) {
+        window.clearTimeout(tapDragHoldTimerRef.current);
+        tapDragHoldTimerRef.current = null;
+      }
+      session.tapDragArmed = false;
+      session.edgeScrollActive = false;
+      session.startedInRightClickCorner = false;
+      setEdgeScrollUi(false);
+
+      if (dragContinuePendingRef.current) {
+        releaseDrag('tap_drag', true);
+      }
+
+      session.maxFingers = Math.max(session.maxFingers, count);
+      const centroid = computeCentroid();
+      session.centroidStartX = centroid.x;
+      session.centroidStartY = centroid.y;
+      session.centroidLastX = centroid.x;
+      session.centroidLastY = centroid.y;
+      session.centroidLastTs = now;
+      session.twoFingerSubMode = 'undecided';
+      session.scrollAxisLock = 'none';
+      session.scrollAccumX = 0;
+      session.scrollAccumY = 0;
+      session.twoFingerTravelAfterStart = 0;
+
+      if (count === 2) {
+        const dist = computeTwoFingerDistance();
+        session.pinchInitialDist = dist;
+        session.pinchAnchorDist = dist;
+      } else if (count >= 3 && activeDragSourceRef.current === 'two_finger_draw') {
+        releaseDrag('two_finger_draw', true);
       }
     }
 
-    syncVisualPointers();
+    syncRipples();
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const map = pointersRef.current;
-    const existing = map.get(e.pointerId);
-    if (!existing) return;
+    if (ignoredPointersRef.current.has(e.pointerId)) return;
+    const prev = pointersRef.current.get(e.pointerId);
+    if (!prev) return;
 
-    const prevX = existing.x;
-    const prevY = existing.y;
-    existing.x = e.clientX;
-    existing.y = e.clientY;
-
-    const gs = gestureStateRef.current;
-    const count = map.size;
-
-    if (count === 1 && gs.maxFingers === 1) {
-      const rawDx = e.clientX - prevX;
-      const rawDy = e.clientY - prevY;
-      const speed = Math.hypot(rawDx, rawDy);
-      gs.totalTravel += speed;
-
-      const netSingleDisp = Math.hypot(e.clientX - gs.singleStartX, e.clientY - gs.singleStartY);
-      if (netSingleDisp > gs.singleMaxDisp) {
-        gs.singleMaxDisp = netSingleDisp;
-      }
-
-      // Brief 45ms / 4px landing deadzone prevents 2-finger taps from nudging the cursor
-      // when finger 1 touches the glass a fraction of a second before finger 2.
-      if (!gs.singleMoveArmed) {
-        if (netSingleDisp >= 4 || performance.now() - gs.startTs >= 55) {
-          gs.singleMoveArmed = true;
-        } else {
-          syncVisualPointers();
-          return;
-        }
-      }
-
-      // Subtle pointer acceleration for crisp precision + fast cross-screen sweep
-      const accel = 1 + Math.min(0.85, speed * 0.035);
-      const scale = settings.touchpad.sensitivity * accel;
-      if (Math.abs(rawDx) > 0.15 || Math.abs(rawDy) > 0.15) {
-        queueCursorDelta(rawDx * scale, rawDy * scale);
-      }
-    } else if (count === 2) {
-      const centroid = getCentroid(map);
-      const dCx = centroid.x - gs.lastCentroidX;
-      const dCy = centroid.y - gs.lastCentroidY;
-      gs.lastCentroidX = centroid.x;
-      gs.lastCentroidY = centroid.y;
-      const stepDist = Math.hypot(dCx, dCy);
-      gs.totalTravel += stepDist;
-
-      const netTwoDisp = Math.hypot(
-        centroid.x - gs.twoFingerStartCentroidX,
-        centroid.y - gs.twoFingerStartCentroidY
-      );
-      if (netTwoDisp > gs.twoFingerMaxDisp) {
-        gs.twoFingerMaxDisp = netTwoDisp;
-      }
-
-      // Pinch zoom only before draw/drag mode engages (requires finger distance change to dominate centroid shift)
-      const currentPinch = getPinchDistance(map);
-      if (currentPinch !== null && gs.initialPinchDist !== null && !gs.twoFingerDrawing) {
-        const pinchDelta = currentPinch - gs.initialPinchDist;
-        if (Math.abs(pinchDelta) >= 36 && Math.abs(pinchDelta) >= netTwoDisp * 1.1) {
-          clearTwoFingerHoldTimer();
-          gs.gestureFired = true;
-          gs.initialPinchDist = currentPinch;
-          fireTouchGesture(pinchDelta > 0 ? 'pinch_out' : 'pinch_in');
-          syncVisualPointers();
-          return;
-        }
-      }
-
-      if (!gs.gestureFired) {
-        const isDrawMode = settings.touchpad.twoFingerDrawMode ?? true;
-        if (isDrawMode) {
-          // Engage 2-Finger Draw / Drag ONLY after deliberate >= 14px net displacement (never on a 2-finger tap!)
-          if (!gs.twoFingerDrawing && netTwoDisp >= 14) {
-            engageTwoFingerDraw();
-          }
-          if (gs.twoFingerDrawing && (Math.abs(dCx) > 0.15 || Math.abs(dCy) > 0.15)) {
-            const drawAccel = 1 + Math.min(0.35, stepDist * 0.015);
-            const drawScale = settings.touchpad.sensitivity * drawAccel;
-            queueCursorDelta(dCx * drawScale, dCy * drawScale);
-          }
-        } else if (netTwoDisp >= 10 && (Math.abs(dCx) > 0.5 || Math.abs(dCy) > 0.5)) {
-          clearTwoFingerHoldTimer();
-          gs.gestureFired = true;
-          const dir = settings.touchpad.naturalScroll ? 1 : -1;
-          const speed = settings.touchpad.scrollSpeed * 1.4;
-          onScroll(dCx * speed * dir, dCy * speed * dir);
-        }
-      } else if (!(settings.touchpad.twoFingerDrawMode ?? true) && (Math.abs(dCx) > 0.5 || Math.abs(dCy) > 0.5)) {
-        // Continue smooth 2-finger scrolling once scroll gesture has started
-        const dir = settings.touchpad.naturalScroll ? 1 : -1;
-        const speed = settings.touchpad.scrollSpeed * 1.4;
-        onScroll(dCx * speed * dir, dCy * speed * dir);
-      }
-    } else if ((count === 3 || count === 4) && !gs.gestureFired) {
-      const centroid = getCentroid(map);
-      const totalDx = centroid.x - gs.centroidStartX;
-      const totalDy = centroid.y - gs.centroidStartY;
-      gs.totalTravel = Math.max(gs.totalTravel, Math.hypot(totalDx, totalDy));
-
-      const threshold = 48;
-      if (Math.abs(totalDx) > threshold || Math.abs(totalDy) > threshold) {
-        gs.gestureFired = true;
-        if (count === 3) {
-          if (Math.abs(totalDy) >= Math.abs(totalDx)) {
-            fireTouchGesture(totalDy < 0 ? 'swipe_3_up' : 'swipe_3_down');
-          } else {
-            fireTouchGesture(totalDx < 0 ? 'swipe_3_left' : 'swipe_3_right');
-          }
-        } else {
-          fireTouchGesture(totalDx < 0 ? 'swipe_4_left' : 'swipe_4_right');
-        }
-      }
-    }
-
-    syncVisualPointers();
-  };
-
-  const handlePointerUpOrCancel = (e: React.PointerEvent<HTMLDivElement>) => {
-    const map = pointersRef.current;
-    map.delete(e.pointerId);
-    const gs = gestureStateRef.current;
-
-    if (map.size < 2) {
-      clearTwoFingerHoldTimer();
-      // Immediately lift held pen/finger when user lifts either finger from 2-finger draw mode
-      if (gs.twoFingerDrawing) {
-        endTwoFingerDrawIfActive();
-        gs.gestureFired = true; // Prevent accidental tap_2 after drawing/dragging
-      }
-    }
-
-    if (map.size === 0) {
-      const now = performance.now();
-      const elapsed = now - gs.startTs;
-      if (!gs.gestureFired) {
-        if (gs.maxFingers === 1 && settings.touchpad.tapToClick && elapsed < 280 && gs.singleMaxDisp < 14) {
-          fireTouchGesture('tap_1');
-        } else if (
-          gs.maxFingers === 2 &&
-          gs.twoFingerStartTs > 0 &&
-          now - gs.twoFingerStartTs < 380 &&
-          elapsed < 460 &&
-          gs.twoFingerMaxDisp < 22
-        ) {
-          fireTouchGesture('tap_2');
-        } else if (gs.maxFingers === 3 && elapsed < 380 && gs.totalTravel < 28) {
-          fireTouchGesture('tap_3');
-        } else if (gs.maxFingers >= 4 && elapsed < 420 && gs.totalTravel < 32) {
-          fireTouchGesture('tap_4');
-        }
-      }
-      gs.initialPinchDist = null;
-      gs.twoFingerMaxDisp = 0;
-      gs.twoFingerStartTs = 0;
-    }
-
-    syncVisualPointers();
-  };
-
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    const dir = settings.touchpad.naturalScroll ? -1 : 1;
-    onScroll(e.deltaX * 0.45 * dir, e.deltaY * 0.45 * dir);
-  };
-
-  const handleSendKeyboard = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = keyboardText.trim();
+    const now = performance.now();
+    const rawDx = e.clientX - prev.lastX;
+    const rawDy = e.clientY - prev.lastY;
+    const dtMs = now - prev.lastTs;
+
+    prev.lastX = e.clientX;
+    prev.lastY = e.clientY;
+    prev.lastTs = now;
+
+    const session = gestureSessionRef.current;
+    const count = pointersRef.current.size;
+
+    // ─── 1-FINGER MODE (Cursor Move, Tap-Drag, Left-Button Drag, Edge Scroll) ───
+    if (count === 1 && session.maxFingers === 1) {
+      const moveDist = Math.hypot(rawDx, rawDy);
+      session.totalTravel += moveDist;
+
+      // Edge vertical scroll strip
+      if (session.edgeScrollActive) {
+        if (session.totalTravel >= 5) {
+          const dir = tp.naturalScroll ? -1 : 1;
+          const scrollDy = rawDy * tp.scrollSpeed * 1.65 * dir;
+          if (Math.abs(scrollDy) > 0.25) {
+            onScroll(0, scrollDy);
+            const normDt = Math.max(8, Math.min(35, dtMs)) / 16.67;
+            const instVy = scrollDy / normDt;
+            scrollVelRef.current.vx = 0;
+            scrollVelRef.current.vy = scrollVelRef.current.vy * 0.45 + instVy * 0.55;
+            scrollVelRef.current.lastTs = now;
+          }
+          if (!hudLabel) flashHud('Kenar Kaydırma', 650);
+        }
+        syncRipples();
+        return;
+      }
+
+      // If Double-Tap & Drag was armed and finger starts gliding >= 4.5px, immediately engage drag!
+      if (session.tapDragArmed && activeDragSourceRef.current === null && session.totalTravel >= 4.5) {
+        if (tapDragHoldTimerRef.current !== null) {
+          window.clearTimeout(tapDragHoldTimerRef.current);
+          tapDragHoldTimerRef.current = null;
+        }
+        engageDrag('tap_drag', 'Çift Dokun & Sürükle', 12);
+      }
+
+      const { dx, dy } = scaleRawDeltaToCursor(rawDx, rawDy, dtMs);
+      if (dx !== 0 || dy !== 0) {
+        queueCursorDelta(dx, dy);
+      }
+      syncRipples();
+      return;
+    }
+
+    // ─── 2-FINGER MODE (Pinch-to-Zoom, Laptop Scroll + Axis Lock + Inertia, OR 2-Finger Draw) ───
+    if (count === 2 && session.maxFingers === 2) {
+      const centroid = computeCentroid();
+      const cdx = centroid.x - session.centroidLastX;
+      const cdy = centroid.y - session.centroidLastY;
+      const cDt = Math.max(4, now - session.centroidLastTs);
+      session.centroidLastX = centroid.x;
+      session.centroidLastY = centroid.y;
+      session.centroidLastTs = now;
+
+      const centroidStep = Math.hypot(cdx, cdy);
+      session.totalTravel += centroidStep;
+      session.twoFingerTravelAfterStart += centroidStep;
+
+      const currentDist = computeTwoFingerDistance();
+      const pinchDeltaFromInitial = currentDist - session.pinchInitialDist;
+      const pinchDeltaFromAnchor = currentDist - session.pinchAnchorDist;
+
+      // 1) Decide between Pinch-to-Zoom vs Scroll/Draw if undecided
+      if (session.twoFingerSubMode === 'undecided') {
+        if (Math.abs(pinchDeltaFromInitial) >= 24 && Math.abs(pinchDeltaFromInitial) > session.twoFingerTravelAfterStart * 1.15) {
+          session.twoFingerSubMode = 'pinch';
+        } else if (session.twoFingerTravelAfterStart >= 7) {
+          session.twoFingerSubMode = tp.twoFingerDrawMode ? 'draw' : 'scroll';
+        }
+      }
+
+      // 2) Continuous Multi-Step Pinch-to-Zoom
+      if (session.twoFingerSubMode === 'pinch') {
+        const PINCH_STEP_PX = 34;
+        if (Math.abs(pinchDeltaFromAnchor) >= PINCH_STEP_PX) {
+          if (pinchDeltaFromAnchor > 0) {
+            fireGesture('pinch_out', 'Yakınlaştır (+)');
+          } else {
+            fireGesture('pinch_in', 'Uzaklaştır (-)');
+          }
+          // Reset anchor so user can smoothly zoom multiple steps without lifting fingers
+          session.pinchAnchorDist = currentDist;
+        }
+        syncRipples();
+        return;
+      }
+
+      // 3) 2-Finger Draw / Continuous Press-and-Hold Drag Mode (when toggled ON)
+      if (session.twoFingerSubMode === 'draw') {
+        if (activeDragSourceRef.current !== 'two_finger_draw') {
+          engageDrag('two_finger_draw', '2 Parmak Çizim / Sürükleme', 14);
+        }
+        const { dx, dy } = scaleRawDeltaToCursor(cdx, cdy, cDt);
+        if (dx !== 0 || dy !== 0) {
+          queueCursorDelta(dx, dy);
+        }
+        syncRipples();
+        return;
+      }
+
+      // 4) True Laptop 2-Finger Scroll (Axis-Locked Vertical/Horizontal + Kinetic Velocity Feed)
+      if (session.twoFingerSubMode === 'scroll') {
+        session.scrollAccumX += cdx;
+        session.scrollAccumY += cdy;
+
+        if (session.scrollAxisLock === 'none' && Math.hypot(session.scrollAccumX, session.scrollAccumY) >= 8) {
+          const ax = Math.abs(session.scrollAccumX);
+          const ay = Math.abs(session.scrollAccumY);
+          if (ay > ax * 1.45) {
+            session.scrollAxisLock = 'y';
+          } else if (ax > ay * 1.45) {
+            session.scrollAxisLock = 'x';
+          } else {
+            session.scrollAxisLock = 'free';
+          }
+        } else if (session.scrollAxisLock === 'y' && Math.abs(cdx) > Math.abs(cdy) * 1.9 && Math.abs(cdx) > 8) {
+          session.scrollAxisLock = 'free';
+        } else if (session.scrollAxisLock === 'x' && Math.abs(cdy) > Math.abs(cdx) * 1.9 && Math.abs(cdy) > 8) {
+          session.scrollAxisLock = 'free';
+        }
+
+        const dir = tp.naturalScroll ? -1 : 1;
+        const speedMult = tp.scrollSpeed * 1.55;
+        let outDx = session.scrollAxisLock === 'y' ? 0 : cdx * speedMult * dir;
+        let outDy = session.scrollAxisLock === 'x' ? 0 : cdy * speedMult * dir;
+
+        // Slight acceleration for fast 2-finger flicks
+        const flickBoost = Math.min(2.1, 1 + centroidStep * 0.025);
+        outDx *= flickBoost;
+        outDy *= flickBoost;
+
+        if (Math.abs(outDx) > 0.25 || Math.abs(outDy) > 0.25) {
+          onScroll(outDx, outDy);
+          const normDt = Math.max(8, Math.min(35, cDt)) / 16.67;
+          const instVx = outDx / normDt;
+          const instVy = outDy / normDt;
+          scrollVelRef.current.vx = scrollVelRef.current.vx * 0.42 + instVx * 0.58;
+          scrollVelRef.current.vy = scrollVelRef.current.vy * 0.42 + instVy * 0.58;
+          scrollVelRef.current.lastTs = now;
+        }
+      }
+
+      syncRipples();
+      return;
+    }
+
+    // ─── 3-FINGER MODE (MacBook 3-Finger Drag OR Directional Swipes) ───
+    if (count === 3 && session.maxFingers === 3) {
+      const centroid = computeCentroid();
+      const cdx = centroid.x - session.centroidLastX;
+      const cdy = centroid.y - session.centroidLastY;
+      const cDt = Math.max(4, now - session.centroidLastTs);
+      session.centroidLastX = centroid.x;
+      session.centroidLastY = centroid.y;
+      session.centroidLastTs = now;
+      session.totalTravel += Math.hypot(cdx, cdy);
+
+      if (tp.threeFingerDrag) {
+        if (!session.threeFingerDragEngaged && session.totalTravel >= 6) {
+          session.threeFingerDragEngaged = true;
+          engageDrag('three_finger_drag', '3 Parmak Sürükleme (MacBook)', 14);
+        }
+        if (session.threeFingerDragEngaged) {
+          const { dx, dy } = scaleRawDeltaToCursor(cdx, cdy, cDt);
+          if (dx !== 0 || dy !== 0) {
+            queueCursorDelta(dx, dy);
+          }
+        }
+        syncRipples();
+        return;
+      }
+
+      // Standard 3-finger directional swipes
+      if (!session.swipeTriggered) {
+        const totalDx = centroid.x - session.centroidStartX;
+        const totalDy = centroid.y - session.centroidStartY;
+        const SWIPE_THRESHOLD = 42;
+        if (Math.hypot(totalDx, totalDy) >= SWIPE_THRESHOLD) {
+          session.swipeTriggered = true;
+          if (Math.abs(totalDx) > Math.abs(totalDy)) {
+            fireGesture(totalDx > 0 ? 'swipe_3_right' : 'swipe_3_left');
+          } else {
+            fireGesture(totalDy > 0 ? 'swipe_3_down' : 'swipe_3_up');
+          }
+        }
+      }
+      syncRipples();
+      return;
+    }
+
+    // ─── 4-FINGER MODE (Workspace / Media Swipes) ───
+    if (count >= 4 && !session.swipeTriggered) {
+      const centroid = computeCentroid();
+      const totalDx = centroid.x - session.centroidStartX;
+      const totalDy = centroid.y - session.centroidStartY;
+      session.totalTravel += Math.hypot(rawDx, rawDy);
+      if (Math.abs(totalDx) >= 44 && Math.abs(totalDx) > Math.abs(totalDy) * 1.15) {
+        session.swipeTriggered = true;
+        fireGesture(totalDx > 0 ? 'swipe_4_right' : 'swipe_4_left');
+      }
+      syncRipples();
+    }
+  };
+
+  const handlePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (ignoredPointersRef.current.has(e.pointerId)) {
+      ignoredPointersRef.current.delete(e.pointerId);
+      return;
+    }
+    if (!pointersRef.current.has(e.pointerId)) return;
+    pointersRef.current.delete(e.pointerId);
+
+    const remaining = pointersRef.current.size;
+    const session = gestureSessionRef.current;
+
+    // Release 2-finger draw when fewer than 2 fingers remain
+    if (activeDragSourceRef.current === 'two_finger_draw' && remaining < 2) {
+      releaseDrag('two_finger_draw');
+      flashHud('Bırakıldı', 650);
+    }
+
+    // Release 3-finger MacBook drag when all fingers lift (or drop below 2)
+    if (activeDragSourceRef.current === 'three_finger_drag' && remaining < 2) {
+      releaseDrag('three_finger_drag');
+      flashHud('3 Parmak Bırakıldı', 650);
+    }
+
+    // All fingers lifted from the glass surface
+    if (remaining === 0) {
+      const now = performance.now();
+      const elapsed = now - session.startTime;
+
+      if (tapDragHoldTimerRef.current !== null) {
+        window.clearTimeout(tapDragHoldTimerRef.current);
+        tapDragHoldTimerRef.current = null;
+      }
+
+      // Edge scroll release → optional kinetic inertia
+      if (session.edgeScrollActive) {
+        setEdgeScrollUi(false);
+        if (session.totalTravel >= 6) {
+          startScrollInertia();
+        }
+      }
+
+      // 2-Finger laptop scroll release → smooth kinetic inertia coast!
+      if (session.maxFingers === 2 && session.twoFingerSubMode === 'scroll') {
+        startScrollInertia();
+      }
+
+      // Handle Tap-and-Drag release (with optional Edge Continuation grace window)
+      if (activeDragSourceRef.current === 'tap_drag') {
+        if (tp.dragLockContinuation && session.totalTravel >= 6) {
+          dragContinuePendingRef.current = true;
+          flashHud('Sürükleme devamı aktif...', 420);
+          if (dragContinueTimerRef.current !== null) {
+            window.clearTimeout(dragContinueTimerRef.current);
+          }
+          dragContinueTimerRef.current = window.setTimeout(() => {
+            dragContinueTimerRef.current = null;
+            if (dragContinuePendingRef.current && activeDragSourceRef.current === 'tap_drag') {
+              releaseDrag('tap_drag');
+            }
+          }, 400);
+        } else {
+          releaseDrag('tap_drag');
+        }
+      } else {
+        // Evaluate clean multi-finger & single-finger taps
+        const isTapTiming =
+          session.maxFingers === 1 ? elapsed <= 245 : elapsed <= 310;
+        const isTapTravel =
+          session.maxFingers === 1
+            ? session.totalTravel <= 11
+            : session.maxFingers === 2
+              ? session.totalTravel <= 18 && session.twoFingerSubMode !== 'pinch'
+              : session.totalTravel <= 22;
+
+        if (!session.swipeTriggered && isTapTiming && isTapTravel) {
+          if (session.maxFingers === 1) {
+            // If user tapped quickly while a drag-lock was active, unlock & drop cleanly
+            if (activeDragSourceRef.current === 'drag_lock') {
+              releaseDrag('drag_lock');
+              flashHud('Sürükleme Kilidi Kapandı', 800);
+            } else if (session.startedInRightClickCorner) {
+              // Physical bottom-right corner laptop right-click
+              const rightAction = settings.touchMappings.tap_2 !== 'none' ? settings.touchMappings.tap_2 : 'right_click';
+              triggerHaptic(tp.hapticFeedback, [10, 18, 10]);
+              flashHud('Sağ Tık (Köşe)');
+              onTriggerAction(rightAction, 'touchpad', 'Sağ Tık (Köşe)');
+              lastSingleTapRef.current = null;
+            } else if (tp.tapToClick) {
+              if (session.tapDragArmed) {
+                // Fast 2nd tap without drag → fires second crisp left click (native double-click!)
+                lastSingleTapRef.current = null;
+                fireGesture('tap_1', 'Çift Tık');
+              } else {
+                lastSingleTapRef.current = { ts: now, x: e.clientX, y: e.clientY };
+                fireGesture('tap_1');
+              }
+            }
+          } else if (session.maxFingers === 2 && tp.tapToClick) {
+            lastSingleTapRef.current = null;
+            fireGesture('tap_2');
+          } else if (session.maxFingers === 3 && tp.tapToClick) {
+            lastSingleTapRef.current = null;
+            fireGesture('tap_3');
+          } else if (session.maxFingers >= 4 && tp.tapToClick) {
+            lastSingleTapRef.current = null;
+            fireGesture('tap_4');
+          }
+        } else if (session.totalTravel > 12) {
+          lastSingleTapRef.current = null;
+        }
+      }
+
+      // Reset session cleanly
+      session.maxFingers = 0;
+      session.swipeTriggered = false;
+      session.totalTravel = 0;
+      session.twoFingerSubMode = 'undecided';
+      session.scrollAxisLock = 'none';
+      session.scrollAccumX = 0;
+      session.scrollAccumY = 0;
+      session.edgeScrollActive = false;
+      session.startedInRightClickCorner = false;
+      session.tapDragArmed = false;
+      session.twoFingerTravelAfterStart = 0;
+      session.threeFingerDragEngaged = false;
+    }
+
+    syncRipples();
+  };
+
+  // ─── Physical Laptop Bottom Left Mouse Button (Supports Tap Click AND Hold-to-Drag with Thumb!) ───
+  const handleLeftMouseButtonDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    stopScrollInertia();
+    leftBtnPressedRef.current = true;
+    leftBtnPointerIdRef.current = e.pointerId;
+    setLeftButtonDownUi(true);
+
+    // If a finger is already on the glass surface, engage drag immediately!
+    if (pointersRef.current.size > 0) {
+      engageDrag('left_button', 'Sürükle & Bırak (Sol Tuş)', 12);
+      return;
+    }
+
+    // Otherwise engage hold-to-drag if button stays held >= 145ms
+    if (leftBtnHoldTimerRef.current !== null) {
+      window.clearTimeout(leftBtnHoldTimerRef.current);
+    }
+    leftBtnHoldTimerRef.current = window.setTimeout(() => {
+      leftBtnHoldTimerRef.current = null;
+      if (leftBtnPressedRef.current) {
+        engageDrag('left_button', 'Sol Tuş Basılı (Sürükle)', 12);
+      }
+    }, 145);
+  };
+
+  const handleLeftMouseButtonUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (leftBtnPointerIdRef.current !== null && leftBtnPointerIdRef.current !== e.pointerId) return;
+    leftBtnPressedRef.current = false;
+    leftBtnPointerIdRef.current = null;
+    setLeftButtonDownUi(false);
+
+    if (leftBtnHoldTimerRef.current !== null) {
+      window.clearTimeout(leftBtnHoldTimerRef.current);
+      leftBtnHoldTimerRef.current = null;
+    }
+
+    if (activeDragSourceRef.current === 'left_button') {
+      releaseDrag('left_button');
+      flashHud('Bırakıldı', 650);
+    } else if (activeDragSourceRef.current === 'drag_lock') {
+      releaseDrag('drag_lock');
+      flashHud('Sürükleme Kilidi Kapandı', 800);
+    } else {
+      triggerHaptic(tp.hapticFeedback, 12);
+      flashHud('Sol Tık', 700);
+      onTriggerAction('left_click', 'touchpad', 'Sol Tık');
+    }
+  };
+
+  const handleToggleDragLock = () => {
+    if (activeDragSourceRef.current === 'drag_lock') {
+      releaseDrag('drag_lock');
+      flashHud('Sürükleme Kilidi Kapandı', 850);
+    } else {
+      engageDrag('drag_lock', 'Sürükleme Kilidi Açık', 16);
+    }
+  };
+
+  const handleRightMouseButtonClick = () => {
+    triggerHaptic(tp.hapticFeedback, [10, 18, 10]);
+    flashHud('Sağ Tık', 800);
+    onTriggerAction('right_click', 'touchpad', 'Sağ Tık');
+  };
+
+  const handleTextSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = textDraft.trim();
     if (!cleaned) return;
     onSendText(cleaned);
-    showFeedback(`Metin gönderildi: "${cleaned.slice(0, 24)}"`);
-    setKeyboardText('');
+    setTextDraft('');
+    flashHud('Metin gönderildi');
   };
 
+  const isDragActive = activeDragUi !== null;
+  const isDragLockActive = activeDragUi === 'drag_lock';
+
   return (
-    <div className="flex flex-col gap-3 h-full">
-      {/* Main Precision Touch Surface */}
+    <div className="flex flex-col gap-3 w-full">
+      {/* Main Precision Laptop Glass Trackpad */}
       <div
-        ref={surfaceRef}
+        ref={padRef}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUpOrCancel}
-        onPointerCancel={handlePointerUpOrCancel}
-        onWheel={handleWheel}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          if (pointersRef.current.size === 0 && performance.now() - lastTap2TsRef.current > 450) {
-            fireTouchGesture('tap_2');
-          }
-        }}
-        role="application"
-        aria-label="Çoklu parmak destekli dokunmatik yüzey"
-        className="touch-surface touchpad-grid relative flex-1 min-h-[320px] sm:min-h-[380px] lg:min-h-[440px] rounded-2xl bg-white dark:bg-[#15181E] border border-slate-200 dark:border-[#272C36] overflow-hidden cursor-crosshair select-none"
+        onPointerUp={handlePointerEnd}
+        onPointerCancel={handlePointerEnd}
+        onContextMenu={(e) => e.preventDefault()}
+        className={`relative w-full h-[56vh] min-h-[340px] max-h-[600px] rounded-2xl border select-none touch-none overflow-hidden transition-colors shadow-inner ${
+          isDragActive
+            ? 'bg-gradient-to-b from-[#0E1815] to-[#0A110F] border-emerald-500/65 shadow-[inset_0_0_32px_rgba(16,185,129,0.14)]'
+            : 'bg-gradient-to-b from-[#171B22] to-[#11141A] border-[#29303D]'
+        }`}
       >
-        {/* Top subtle surface bar */}
-        <div className="absolute inset-x-0 top-0 px-4 py-3 flex items-center justify-between pointer-events-none">
-          <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2">
-            <span>Dokunmatik Yüzey</span>
-            <span aria-hidden="true">·</span>
-            <span className="font-mono tabular-nums">
-              {twoFingerDrawing
-                ? 'Çizim / Basılı Hareket Aktif'
-                : visualPointers.length > 0
-                  ? `${visualPointers.length} parmak`
-                  : '1–4 parmak'}
+        {/* Subtle Precision Trackpad Micro-Grid */}
+        <div
+          className="absolute inset-0 pointer-events-none opacity-25"
+          style={{
+            backgroundImage: 'radial-gradient(rgba(148,163,184,0.38) 1px, transparent 1px)',
+            backgroundSize: '26px 26px',
+          }}
+        />
+
+        {/* Optional Right-Edge Vertical Scroll Strip */}
+        {tp.edgeScroll && (
+          <div
+            className={`absolute top-3 bottom-3 right-0 w-[11%] max-w-[44px] border-l pointer-events-none flex flex-col items-center justify-center gap-1 transition-colors ${
+              edgeScrollUi
+                ? 'border-cyan-400/55 bg-cyan-500/12 text-cyan-300'
+                : 'border-white/10 bg-white/[0.02] text-slate-500/55'
+            }`}
+          >
+            <span className="text-[10px] font-mono leading-none">▲</span>
+            <span className="w-[2px] h-10 rounded-full bg-current opacity-40" />
+            <span className="text-[10px] font-mono leading-none">▼</span>
+          </div>
+        )}
+
+        {/* Optional Bottom-Right Corner Click Zone Etching (Real Laptop Clickpad Cue) */}
+        {tp.bottomRightClickZone && (
+          <div className="absolute right-0 bottom-0 w-[32%] h-[28%] border-t border-l border-white/[0.07] rounded-tl-xl pointer-events-none flex items-end justify-end p-2.5">
+            <span className="text-[10px] font-medium tracking-wide text-slate-500/55 select-none">
+              Sağ Tık
             </span>
           </div>
-          <div className="text-xs text-slate-400 dark:text-slate-500 font-mono tabular-nums">
-            {settings.touchpad.sensitivity.toFixed(1)}×
-          </div>
-        </div>
-
-        {/* Center quiet guide when idle */}
-        {visualPointers.length === 0 && !feedbackBanner && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center px-6 text-center pointer-events-none">
-            <p className="text-sm font-medium text-slate-500 dark:text-slate-400">
-              1 parmak: İmleç · Dokun: Sol Tık
-            </p>
-            <p className="text-xs text-slate-400 dark:text-slate-500 mt-1">
-              {(settings.touchpad.twoFingerDrawMode ?? true)
-                ? '2 parmak sürükleme: Çizim / Basılı Tutarak Hareket · 3–4 parmak: Özel hareketler'
-                : '2 parmak kaydırma & kıstırma · 3 ve 4 parmak özel hareketler'}
-            </p>
-          </div>
         )}
 
-        {/* Active Draw Mode or Gesture Feedback */}
-        {(twoFingerDrawing || feedbackBanner) && (
-          <div className="absolute inset-x-0 top-12 flex justify-center px-4 pointer-events-none">
-            <div className="px-3.5 py-1.5 rounded-xl bg-emerald-900/95 text-emerald-50 border border-emerald-500/60 text-xs font-medium shadow-sm">
-              {twoFingerDrawing ? 'Çizim / Basılı Tutarak Hareket Aktif' : feedbackBanner}
-            </div>
-          </div>
-        )}
-
-        {/* Touch Point Ripples */}
-        {settings.touchpad.showTouchRipples &&
-          visualPointers.map((pt, idx) => (
+        {/* Top-Center Live Mechanic HUD */}
+        <div className="absolute top-3 left-1/2 -translate-x-1/2 pointer-events-none z-10 flex items-center gap-2">
+          {hudLabel ? (
             <div
-              key={pt.id}
-              style={{
-                transform: `translate3d(${pt.x - 28}px, ${pt.y - 28}px, 0)`,
-              }}
-              className={`absolute top-0 left-0 w-14 h-14 rounded-full border-2 pointer-events-none flex items-center justify-center transition-none ${
-                twoFingerDrawing
-                  ? 'border-emerald-400 bg-emerald-500/25 ring-4 ring-emerald-500/20'
-                  : 'border-emerald-700 bg-emerald-700/15'
+              className={`px-3 py-1 rounded-full backdrop-blur-md border text-xs font-semibold tracking-tight whitespace-nowrap shadow-sm ${
+                isDragActive
+                  ? 'bg-emerald-950/85 border-emerald-400/50 text-emerald-200'
+                  : 'bg-[#0B0E13]/85 border-white/12 text-slate-100'
               }`}
             >
-              <span className="text-[11px] font-mono font-semibold text-emerald-800 dark:text-emerald-300">
-                {idx + 1}
-              </span>
+              {hudLabel}
             </div>
-          ))}
+          ) : isDragActive ? (
+            <div className="px-3 py-1 rounded-full bg-emerald-950/85 border border-emerald-400/45 text-emerald-200 text-xs font-semibold whitespace-nowrap">
+              {isDragLockActive ? 'Sürükleme Kilidi Aktif' : 'Sürükleniyor...'}
+            </div>
+          ) : inertiaActiveUi ? (
+            <div className="px-2.5 py-0.5 rounded-full bg-cyan-950/75 border border-cyan-400/35 text-cyan-200 text-[11px] font-medium whitespace-nowrap">
+              Akıcı Kaydırma
+            </div>
+          ) : null}
+        </div>
 
-        {/* Bottom quick toolbar inside pad corner */}
-        <div
-          className="absolute bottom-3 right-3 flex items-center gap-1.5"
-          onPointerDown={(e) => e.stopPropagation()}
-        >
+        {/* Center Subtle Laptop Guide (Visible only when idle) */}
+        {fingerCount === 0 && !isDragActive && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none px-6 text-center">
+            <div className="w-10 h-10 rounded-xl bg-white/[0.04] border border-white/[0.08] flex items-center justify-center text-slate-400 mb-2.5">
+              <MousePointerClick className="w-4 h-4" />
+            </div>
+            <p className="text-xs sm:text-sm font-medium text-slate-300/80">
+              {tp.twoFingerDrawMode
+                ? '1 Parmak: İmleç · 2 Parmak: Çizim / Sürükle'
+                : '1 Parmak: İmleç · 2 Parmak: Kaydır & Zoom'}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-1 max-w-sm leading-relaxed">
+              {tp.tapAndDrag ? 'Çift dokun-sürükle ile taşı' : 'Sol tuşa basılı tutarak sürükle'}
+              {' · '}
+              {tp.threeFingerDrag ? '3 parmak: MacBook sürükleme' : '3 parmak kaydır: Sistem kısayolları'}
+            </p>
+          </div>
+        )}
+
+        {/* Active Touch Contact Ripples */}
+        {ripples.map((r) => (
+          <div
+            key={r.id}
+            style={{ transform: `translate3d(${r.x - 24}px, ${r.y - 24}px, 0)` }}
+            className={`absolute top-0 left-0 w-12 h-12 rounded-full border-2 pointer-events-none flex items-center justify-center transition-colors ${
+              isDragActive
+                ? 'border-emerald-400 bg-emerald-400/20'
+                : edgeScrollUi || (fingerCount === 2 && !tp.twoFingerDrawMode)
+                  ? 'border-cyan-400 bg-cyan-400/18'
+                  : 'border-emerald-300/80 bg-emerald-400/12'
+            }`}
+          >
+            <div
+              className={`w-2 h-2 rounded-full ${
+                edgeScrollUi || (fingerCount === 2 && !tp.twoFingerDrawMode) ? 'bg-cyan-300' : 'bg-emerald-300'
+              }`}
+            />
+          </div>
+        ))}
+
+        {/* Bottom-Left Compact In-Pad Controls (Instant Mode Switch + Keyboard + Settings) */}
+        <div className="absolute bottom-3 left-3 flex flex-wrap items-center gap-1.5 z-10 max-w-[66%]">
+          {onUpdateTouchpadSettings && (
+            <button
+              type="button"
+              onClick={() => {
+                const nextDraw = !tp.twoFingerDrawMode;
+                onUpdateTouchpadSettings({ twoFingerDrawMode: nextDraw });
+                triggerHaptic(tp.hapticFeedback, 10);
+                flashHud(nextDraw ? '2 Parmak: Çizim / Sürükle' : '2 Parmak: Laptop Kaydırma');
+              }}
+              className={`min-h-[34px] px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer backdrop-blur-md ${
+                tp.twoFingerDrawMode
+                  ? 'bg-emerald-600/90 border-emerald-400/60 text-white'
+                  : 'bg-[#0B0E13]/80 border-white/10 text-slate-200 hover:border-cyan-400/50'
+              }`}
+            >
+              {tp.twoFingerDrawMode ? (
+                <>
+                  <PenTool className="w-3.5 h-3.5" />
+                  <span>2P: Çizim</span>
+                </>
+              ) : (
+                <>
+                  <ScrollText className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>2P: Kaydır</span>
+                </>
+              )}
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => setKeyboardOpen((v) => !v)}
-            className={`min-h-[40px] min-w-[40px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer ${
-              keyboardOpen
-                ? 'bg-blue-600 text-white border-blue-600'
-                : 'bg-slate-100/90 dark:bg-[#1E232D]/90 border-slate-200 dark:border-[#2E3440] text-slate-700 dark:text-slate-200 hover:border-blue-500'
+            onClick={() => setShowKeyboard((v) => !v)}
+            className={`min-h-[34px] px-2.5 py-1.5 rounded-xl border text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer backdrop-blur-md ${
+              showKeyboard
+                ? 'bg-emerald-600 border-emerald-500 text-white'
+                : 'bg-[#0B0E13]/80 border-white/10 text-slate-200 hover:border-slate-500'
             }`}
-            title="Tablete metin gönder"
           >
-            <Keyboard className="w-4 h-4" />
-            <span className="hidden sm:inline">Klavye</span>
+            <Keyboard className="w-3.5 h-3.5" />
+            <span>Klavye</span>
           </button>
           <button
             type="button"
             onClick={onOpenSettings}
-            className="min-h-[40px] min-w-[40px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 bg-slate-100/90 dark:bg-[#1E232D]/90 border border-slate-200 dark:border-[#2E3440] text-slate-700 dark:text-slate-200 hover:border-blue-500 transition-colors cursor-pointer"
-            title="Hareket atamalarını düzenle"
+            className="min-h-[34px] px-2.5 py-1.5 rounded-xl bg-[#0B0E13]/80 border border-white/10 text-[11px] font-medium text-slate-200 hover:border-slate-500 flex items-center gap-1.5 transition-colors cursor-pointer backdrop-blur-md"
           >
-            <SlidersHorizontal className="w-4 h-4" />
-            <span className="hidden sm:inline">Atamalar</span>
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>Ayarlar</span>
           </button>
         </div>
       </div>
 
-      {/* Optional Remote Keyboard Input */}
-      {keyboardOpen && (
+      {/* Physical Laptop Mouse Buttons Row (Hold Left + Glide on Pad = True 2-Handed Drag!) */}
+      {tp.showMouseButtons && (
+        <div className="grid grid-cols-12 gap-2">
+          <button
+            type="button"
+            onPointerDown={handleLeftMouseButtonDown}
+            onPointerUp={handleLeftMouseButtonUp}
+            onPointerCancel={handleLeftMouseButtonUp}
+            onContextMenu={(e) => e.preventDefault()}
+            className={`col-span-5 min-h-[50px] rounded-xl border text-sm font-semibold transition-all cursor-pointer select-none touch-none flex flex-col items-center justify-center leading-tight ${
+              leftButtonDownUi || activeDragUi === 'left_button'
+                ? 'bg-emerald-600 border-emerald-400 text-white scale-[0.99]'
+                : 'bg-white dark:bg-[#171A21] border-slate-200 dark:border-[#282E3A] text-slate-800 dark:text-slate-100 hover:border-emerald-500/60'
+            }`}
+          >
+            <span>Sol Tık</span>
+            <span
+              className={`text-[10px] font-normal ${
+                leftButtonDownUi || activeDragUi === 'left_button'
+                  ? 'text-emerald-100'
+                  : 'text-slate-400 dark:text-slate-500'
+              }`}
+            >
+              Basılı tut + sürükle
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleToggleDragLock}
+            title="Tek elle sürüklemek için basılı tutma kilidini aç/kapa"
+            className={`col-span-2 min-h-[50px] rounded-xl border text-[11px] font-semibold transition-all cursor-pointer flex flex-col items-center justify-center gap-0.5 ${
+              isDragLockActive
+                ? 'bg-emerald-600 border-emerald-400 text-white'
+                : 'bg-white dark:bg-[#171A21] border-slate-200 dark:border-[#282E3A] text-slate-600 dark:text-slate-300 hover:border-emerald-500/60'
+            }`}
+          >
+            {isDragLockActive ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5 opacity-75" />}
+            <span>{isDragLockActive ? 'Kilitli' : 'Kilit'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleRightMouseButtonClick}
+            onContextMenu={(e) => e.preventDefault()}
+            className="col-span-5 min-h-[50px] rounded-xl bg-white dark:bg-[#171A21] border border-slate-200 dark:border-[#282E3A] text-sm font-semibold text-slate-800 dark:text-slate-100 hover:border-emerald-500/60 active:scale-[0.99] transition-all cursor-pointer flex flex-col items-center justify-center leading-tight"
+          >
+            <span>Sağ Tık</span>
+            <span className="text-[10px] font-normal text-slate-400 dark:text-slate-500">Bağlam menüsü</span>
+          </button>
+        </div>
+      )}
+
+      {/* Remote Text / Keyboard Input Drawer */}
+      {showKeyboard && (
         <form
-          onSubmit={handleSendKeyboard}
-          className="flex items-center gap-2 p-2 rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35]"
+          onSubmit={handleTextSubmit}
+          className="flex items-center gap-2 p-2.5 rounded-xl bg-white dark:bg-[#171A21] border border-slate-200 dark:border-[#282E3A]"
         >
           <input
             type="text"
-            value={keyboardText}
-            onChange={(e) => setKeyboardText(e.target.value)}
+            value={textDraft}
+            onChange={(e) => setTextDraft(e.target.value)}
             placeholder="Tablete gönderilecek metni yazın..."
-            className="flex-1 min-h-[42px] px-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#2A303B] text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+            className="flex-1 min-h-[42px] px-3 rounded-lg bg-slate-100 dark:bg-[#0E1013] border border-slate-200 dark:border-[#2A303C] text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
           />
           <button
             type="submit"
-            className="min-h-[42px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="min-h-[42px] px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold flex items-center gap-1.5 cursor-pointer"
           >
-            <Send className="w-3.5 h-3.5" />
+            <Send className="w-4 h-4" />
             Gönder
           </button>
         </form>
       )}
 
-      {/* Tactile Hardware Mouse Buttons */}
-      {settings.touchpad.showMouseButtons && (
-        <div className="grid grid-cols-12 gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              triggerHaptic(settings.touchpad.hapticFeedback, 12);
-              showFeedback('Sol Tık');
-              onTriggerAction('left_click', 'touchpad', 'Sol Tuş');
-            }}
-            className="col-span-5 min-h-[52px] rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#272C36] active:scale-[0.98] active:bg-slate-100 dark:active:bg-[#1E232D] text-xs font-semibold text-slate-800 dark:text-slate-200 transition-transform cursor-pointer"
-          >
-            Sol Tık
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              const next = !dragLocked;
-              setDragLocked(next);
-              triggerHaptic(settings.touchpad.hapticFeedback, 16);
-              showFeedback(next ? 'Basılı Tutma Kilidi Açık (Çiz / Taşı)' : 'Basılı Tutma Kilidi Kapalı');
-              onTriggerAction('drag_lock', 'touchpad', 'Basılı Tutma Kilidi');
-            }}
-            className={`col-span-2 min-h-[52px] rounded-2xl border flex items-center justify-center transition-colors cursor-pointer ${
-              dragLocked
-                ? 'bg-emerald-700 border-emerald-600 text-white'
-                : 'bg-white dark:bg-[#16191F] border-slate-200 dark:border-[#272C36] text-slate-600 dark:text-slate-300 hover:border-emerald-500'
-            }`}
-            title="Çizim / Basılı Tutma Kilidi"
-            aria-label="Çizim ve basılı tutma kilidi"
-          >
-            {dragLocked ? <Lock className="w-4 h-4" /> : <Unlock className="w-4 h-4" />}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              triggerHaptic(settings.touchpad.hapticFeedback, 12);
-              showFeedback('Sağ Tık');
-              onTriggerAction('right_click', 'touchpad', 'Sağ Tuş');
-            }}
-            className="col-span-5 min-h-[52px] rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#272C36] active:scale-[0.98] active:bg-slate-100 dark:active:bg-[#1E232D] text-xs font-semibold text-slate-800 dark:text-slate-200 transition-transform cursor-pointer"
-          >
-            Sağ Tık
-          </button>
-        </div>
-      )}
-
-      {/* Quick Multi-Finger Trigger Row (great for 1-handed reach & desktop testing) */}
+      {/* Quick Gesture Shortcuts Bar */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-        {(['swipe_3_up', 'swipe_3_down', 'swipe_3_left', 'swipe_3_right'] as TouchGestureId[]).map((gid) => {
-          const actionId = settings.touchMappings[gid];
+        {(
+          [
+            { id: 'swipe_3_up', title: '3 Parmak ↑' },
+            { id: 'swipe_3_down', title: '3 Parmak ↓' },
+            { id: 'swipe_3_left', title: '3 Parmak ←' },
+            { id: 'swipe_3_right', title: '3 Parmak →' },
+          ] as Array<{ id: TouchGestureId; title: string }>
+        ).map((item) => {
+          const actionId = settings.touchMappings[item.id];
           const def = getActionDefinition(actionId);
           return (
             <button
-              key={gid}
+              key={item.id}
               type="button"
-              onClick={() => fireTouchGesture(gid)}
-              className="min-h-[48px] px-3 py-2 rounded-xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] hover:border-blue-500/60 text-left transition-colors cursor-pointer"
+              onClick={() => fireGesture(item.id)}
+              className="min-h-[44px] px-3 py-2 rounded-xl bg-white dark:bg-[#171A21] border border-slate-200 dark:border-[#282E3A] hover:border-emerald-500/50 text-left transition-colors cursor-pointer"
             >
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                {TOUCH_GESTURE_LABEL_MAP[gid]}
-              </div>
-              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate mt-0.5">
-                {actionId === 'custom_shortcut' ? settings.customShortcutLabel : def.label}
-              </div>
+              <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">{item.title}</div>
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">{def.label}</div>
             </button>
           );
         })}
       </div>
     </div>
   );
-}
+});

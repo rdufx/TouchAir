@@ -12,6 +12,7 @@ import {
 const SETTINGS_STORAGE_KEY = 'touchair_settings_v1';
 const FOUR_FINGERS_ZOOM_MIGRATION_KEY = 'asafair_migrated_4f_zoom_v2';
 const FIST_PALM_MIGRATION_KEY = 'asafair_migrated_fist_palm_v1';
+const LAPTOP_TOUCHPAD_MIGRATION_KEY = 'asafair_migrated_laptop_touchpad_v1';
 const ROOM_STORAGE_KEY = 'touchair_last_room_v1';
 const LAN_HOST_STORAGE_KEY = 'touchair_lan_host_v1';
 const TAILSCALE_TARGETS_STORAGE_KEY = 'asafair_tailscale_targets_v1';
@@ -484,6 +485,21 @@ export function loadSettings(): AppSettings {
       tabletHandMappings.open_palm = 'home';
     }
 
+    const needsLaptopTouchpadMigration = !localStorage.getItem(LAPTOP_TOUCHPAD_MIGRATION_KEY);
+    const mergedTouchpad = {
+      ...DEFAULT_SETTINGS.touchpad,
+      ...(parsed.touchpad ?? {}),
+    };
+    if (needsLaptopTouchpadMigration) {
+      mergedTouchpad.twoFingerDrawMode = false;
+      mergedTouchpad.pointerAcceleration = 'balanced';
+      mergedTouchpad.scrollInertia = true;
+      mergedTouchpad.tapAndDrag = true;
+      mergedTouchpad.dragLockContinuation = true;
+      mergedTouchpad.bottomRightClickZone = true;
+      mergedTouchpad.palmRejection = true;
+    }
+
     const mergedSettings: AppSettings = {
       ...DEFAULT_SETTINGS,
       ...parsed,
@@ -493,10 +509,7 @@ export function loadSettings(): AppSettings {
         ...DEFAULT_SETTINGS.nahEffect,
         ...(parsed.nahEffect ?? {}),
       },
-      touchpad: {
-        ...DEFAULT_SETTINGS.touchpad,
-        ...(parsed.touchpad ?? {}),
-      },
+      touchpad: mergedTouchpad,
       phoneCamera: {
         ...DEFAULT_SETTINGS.phoneCamera,
         ...(parsed.phoneCamera ?? {}),
@@ -513,13 +526,16 @@ export function loadSettings(): AppSettings {
       tabletHandMappings,
     };
 
-    if (needsFourFingersZoomMigration || needsFistPalmMigration) {
+    if (needsFourFingersZoomMigration || needsFistPalmMigration || needsLaptopTouchpadMigration) {
       try {
         if (needsFourFingersZoomMigration) {
           localStorage.setItem(FOUR_FINGERS_ZOOM_MIGRATION_KEY, '1');
         }
         if (needsFistPalmMigration) {
           localStorage.setItem(FIST_PALM_MIGRATION_KEY, '1');
+        }
+        if (needsLaptopTouchpadMigration) {
+          localStorage.setItem(LAPTOP_TOUCHPAD_MIGRATION_KEY, '1');
         }
         localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(mergedSettings));
       } catch {
