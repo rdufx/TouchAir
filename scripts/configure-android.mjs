@@ -2162,7 +2162,7 @@ public class TouchAirAccessibilityService extends AccessibilityService {
                 CharSequence descCs = node.getContentDescription();
                 if (descCs != null) {
                     String desc = descCs.toString().trim();
-                    if (desc.equals(dStr) || desc.startsWith(dStr + " ") || desc.startsWith(dStr + ",") || desc.startsWith(dStr + "\n")) {
+                    if (desc.equals(dStr) || desc.startsWith(dStr + " ") || desc.startsWith(dStr + ",") || desc.startsWith(dStr + "\\n")) {
                         score = inKeypadArea ? 55 : 15;
                     }
                 }
