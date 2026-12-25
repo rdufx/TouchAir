@@ -25,7 +25,8 @@ export type HandGestureId =
   | 'thumbs_down'
   | 'three_fingers'
   | 'four_fingers'
-  | 'rock_sign';
+  | 'rock_sign'
+  | 'nah_sign';
 
 export type ActionId =
   | 'none'
@@ -44,6 +45,7 @@ export type ActionId =
   | 'screenshot'
   | 'split_screen'
   | 'lock_screen'
+  | 'unlock_tablet'
   | 'zoom_in'
   | 'zoom_out'
   | 'scroll_up'
@@ -62,6 +64,7 @@ export type ActionId =
   | 'copy'
   | 'paste'
   | 'undo'
+  | 'nah_popup'
   | 'custom_shortcut';
 
 export type ActionCategory =
@@ -111,6 +114,18 @@ export interface CameraTrackingSettings {
   zoomSensitivity: number; // 0.4 - 2.5
 }
 
+export type NahEffectPreset = 'nah_stamp' | 'error_403' | 'confetti_troll' | 'custom';
+export type NahEffectColor = 'crimson' | 'amber' | 'emerald' | 'violet';
+
+export interface NahEffectSettings {
+  preset: NahEffectPreset;
+  headline: string;
+  subtitle: string;
+  color: NahEffectColor;
+  durationMs: number;
+  soundEnabled: boolean;
+}
+
 export interface AppSettings {
   touchpad: TouchpadSettings;
   phoneCamera: CameraTrackingSettings;
@@ -120,6 +135,8 @@ export interface AppSettings {
   tabletHandMappings: Record<HandGestureId, ActionId>;
   syncCameraMappings: boolean;
   customShortcutLabel: string;
+  nahEffect: NahEffectSettings;
+  tabletUnlockPin: string;
   customServerUrl: string;
   githubRepo: string;
   autoCheckUpdates: boolean;
@@ -152,6 +169,14 @@ export interface RoomPeer {
   connectedAt: number;
 }
 
+export type RemoteAppCategory = 'core' | 'media' | 'social' | 'notes' | 'tools' | 'other';
+
+export interface RemoteAppInfo {
+  packageName: string;
+  label: string;
+  category?: RemoteAppCategory;
+}
+
 export type WsClientMessage =
   | { type: 'room:join'; roomCode: string; role: DeviceRole; deviceName: string }
   | { type: 'cursor:delta'; dx: number; dy: number; source: InputSource }
@@ -160,9 +185,12 @@ export type WsClientMessage =
   | { type: 'pointer:up'; x?: number; y?: number; source: InputSource }
   | { type: 'cursor:scroll'; dx: number; dy: number }
   | { type: 'volume:set'; level: number; source: InputSource }
-  | { type: 'action:trigger'; action: ActionId; source: InputSource; gestureLabel: string; customLabel?: string }
+  | { type: 'action:trigger'; action: ActionId; source: InputSource; gestureLabel: string; customLabel?: string; pin?: string; nahEffect?: NahEffectSettings }
   | { type: 'text:input'; text: string }
   | { type: 'settings:sync'; settings: Partial<AppSettings> }
+  | { type: 'apps:scan' }
+  | { type: 'apps:list'; apps: RemoteAppInfo[]; scannedAt: number }
+  | { type: 'app:launch'; packageName: string; label: string; aliasKey?: string }
   | { type: 'ping'; ts: number };
 
 export type WsServerMessage =
@@ -174,9 +202,12 @@ export type WsServerMessage =
   | { type: 'pointer:up'; x?: number; y?: number; source: InputSource; senderId: string }
   | { type: 'cursor:scroll'; dx: number; dy: number; senderId: string }
   | { type: 'volume:set'; level: number; source: InputSource; senderId: string }
-  | { type: 'action:trigger'; action: ActionId; source: InputSource; gestureLabel: string; customLabel?: string; senderId: string }
+  | { type: 'action:trigger'; action: ActionId; source: InputSource; gestureLabel: string; customLabel?: string; pin?: string; nahEffect?: NahEffectSettings; senderId: string }
   | { type: 'text:input'; text: string; senderId: string }
   | { type: 'settings:sync'; settings: Partial<AppSettings>; senderId: string }
+  | { type: 'apps:scan'; senderId: string }
+  | { type: 'apps:list'; apps: RemoteAppInfo[]; scannedAt: number; senderId: string }
+  | { type: 'app:launch'; packageName: string; label: string; aliasKey?: string; senderId: string }
   | { type: 'pong'; ts: number }
   | { type: 'error'; message: string };
 
@@ -198,6 +229,7 @@ export const ACTION_CATALOG: ActionDefinition[] = [
   { id: 'screenshot', label: 'Ekran Görüntüsü Al', category: 'Sistem', shortcutHint: 'PrtSc' },
   { id: 'split_screen', label: 'Bölünmüş Ekran', category: 'Sistem', shortcutHint: 'Split' },
   { id: 'lock_screen', label: 'Ekranı Kilitle', category: 'Sistem', shortcutHint: 'Lock' },
+  { id: 'unlock_tablet', label: 'Tableti Şifreyle Aç (Otomatik Kilit Aç)', category: 'Sistem', shortcutHint: 'Unlock' },
 
   { id: 'zoom_in', label: 'Yakınlaştır (+)', category: 'Gezinme ve Görünüm', shortcutHint: 'Ctrl +' },
   { id: 'zoom_out', label: 'Uzaklaştır (-)', category: 'Gezinme ve Görünüm', shortcutHint: 'Ctrl -' },
@@ -219,6 +251,7 @@ export const ACTION_CATALOG: ActionDefinition[] = [
   { id: 'copy', label: 'Kopyala', category: 'Sunum ve Kısayol', shortcutHint: 'Ctrl+C' },
   { id: 'paste', label: 'Yapıştır', category: 'Sunum ve Kısayol', shortcutHint: 'Ctrl+V' },
   { id: 'undo', label: 'Geri Al', category: 'Sunum ve Kısayol', shortcutHint: 'Ctrl+Z' },
+  { id: 'nah_popup', label: 'Nah! İkonik Ekran Efekti', category: 'Sunum ve Kısayol', shortcutHint: 'NAH!' },
   { id: 'custom_shortcut', label: 'Özel Kısayol Komutu', category: 'Sunum ve Kısayol', shortcutHint: 'Custom' },
 ];
 
@@ -263,6 +296,11 @@ export const HAND_GESTURES: GestureMetadata[] = [
     label: 'Rock İşareti (1. Çift El Modu · Ses/Oynat)',
     description: 'İşaret ve serçe parmak açıkken 1. çift el modunu (Ses, Oynat/Duraklat) açar',
   },
+  {
+    id: 'nah_sign',
+    label: 'Nah İşareti (İkonik Ekran Efekti)',
+    description: 'Başparmak işaret ve orta parmak arasına sıkıştırıldığında ekranda aniden ikonik efekt çıkarır',
+  },
 ];
 
 export const DEFAULT_TOUCH_MAPPINGS: Record<TouchGestureId, ActionId> = {
@@ -281,8 +319,8 @@ export const DEFAULT_TOUCH_MAPPINGS: Record<TouchGestureId, ActionId> = {
 };
 
 export const DEFAULT_HAND_MAPPINGS: Record<HandGestureId, ActionId> = {
-  open_palm: 'media_play_pause',
-  closed_fist: 'volume_mute',
+  open_palm: 'home',
+  closed_fist: 'lock_screen',
   pinch_click: 'left_click',
   victory: 'draw_mode',
   thumbs_up: 'volume_up',
@@ -290,6 +328,7 @@ export const DEFAULT_HAND_MAPPINGS: Record<HandGestureId, ActionId> = {
   three_fingers: 'recents',
   four_fingers: 'two_hand_zoom_mode',
   rock_sign: 'two_hand_mode',
+  nah_sign: 'nah_popup',
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -332,6 +371,15 @@ export const DEFAULT_SETTINGS: AppSettings = {
   tabletHandMappings: { ...DEFAULT_HAND_MAPPINGS },
   syncCameraMappings: false,
   customShortcutLabel: 'Ctrl+Shift+S',
+  nahEffect: {
+    preset: 'nah_stamp',
+    headline: 'NAH ALIRSIN!',
+    subtitle: 'Erişim Reddedildi · Özel Hareket',
+    color: 'crimson',
+    durationMs: 2400,
+    soundEnabled: true,
+  },
+  tabletUnlockPin: '',
   customServerUrl: '',
   githubRepo: 'rdufx/TouchAir',
   autoCheckUpdates: false,

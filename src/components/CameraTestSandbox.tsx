@@ -3,14 +3,17 @@ import {
   Eraser,
   FileText,
   Folder,
+  Home,
   Image as ImageIcon,
   Layers,
+  Lock,
   MousePointer2,
   Music,
   Pause,
   Play,
   RotateCcw,
   Target,
+  Unlock,
   Volume2,
   ZoomIn,
 } from 'lucide-react';
@@ -190,6 +193,8 @@ export function CameraTestSandbox({
   const [ripples, setRipples] = useState<ClickRipple[]>([]);
   const [zoomScale, setZoomScale] = useState<number>(1);
   const [mediaPlaying, setMediaPlaying] = useState<boolean>(false);
+  const [screenLocked, setScreenLocked] = useState<boolean>(false);
+  const [statusNotice, setStatusNotice] = useState<{ kind: 'unlock' | 'home'; text: string } | null>(null);
 
   const screenRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -409,6 +414,20 @@ export function CameraTestSandbox({
     } else if (lastActionTick.action === 'zoom_out') {
       const step = Math.max(0.06, Math.min(0.32, Math.round(0.12 * zoomSensitivity * 100) / 100));
       setZoomScale((prev) => Math.max(0.6, Math.round((prev - step) * 100) / 100));
+    } else if (lastActionTick.action === 'lock_screen') {
+      setScreenLocked(true);
+      setStatusNotice(null);
+    } else if (lastActionTick.action === 'unlock_tablet') {
+      setScreenLocked(false);
+      setStatusNotice({ kind: 'unlock', text: 'Şifre Otomatik Girildi · Kilit Açıldı' });
+      window.setTimeout(() => {
+        setStatusNotice((prev) => (prev?.kind === 'unlock' ? null : prev));
+      }, 2400);
+    } else if (lastActionTick.action === 'home') {
+      setStatusNotice({ kind: 'home', text: 'Ana Ekran Tuşu Tetiklendi' });
+      window.setTimeout(() => {
+        setStatusNotice((prev) => (prev?.kind === 'home' ? null : prev));
+      }, 1800);
     }
   }, [lastActionTick, cursor.x, cursor.y, cursor.pressed, cursor.dragLocked, zoomSensitivity]);
 
@@ -589,6 +608,44 @@ export function CameraTestSandbox({
                 }`}
               />
             </div>
+
+            {/* Simulated Lock Screen Overlay (Fist -> Lock, Shaka+Rock->Victory->Shaka -> Unlock) */}
+            {screenLocked && (
+              <div className="absolute inset-0 z-[55] bg-slate-950/88 backdrop-blur-sm flex flex-col items-center justify-center p-5 text-center">
+                <div className="w-11 h-11 rounded-2xl bg-amber-500/15 border border-amber-400/40 flex items-center justify-center mb-2.5">
+                  <Lock className="w-5 h-5 text-amber-300" />
+                </div>
+                <div className="text-sm font-semibold text-white">Tablet Kilitli (Test)</div>
+                <div className="text-[11px] text-slate-300 mt-1 max-w-xs">
+                  Açmak için: Ana El Baş+Serçe tutarken 2. Elde sırayla Rock → Zafer → Baş+Serçe yapın
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setScreenLocked(false)}
+                  className="mt-3 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-200 cursor-pointer"
+                >
+                  Kilidi Elle Aç
+                </button>
+              </div>
+            )}
+
+            {/* Brief Unlock / Home Confirmation Toast */}
+            {!screenLocked && statusNotice && (
+              <div
+                className={`absolute top-3 left-1/2 -translate-x-1/2 z-[56] px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 shadow-lg pointer-events-none ${
+                  statusNotice.kind === 'unlock'
+                    ? 'bg-emerald-950/90 border-emerald-500/50 text-emerald-200'
+                    : 'bg-blue-950/90 border-blue-500/50 text-blue-200'
+                }`}
+              >
+                {statusNotice.kind === 'unlock' ? (
+                  <Unlock className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Home className="w-3.5 h-3.5 text-blue-400" />
+                )}
+                <span>{statusNotice.text}</span>
+              </div>
+            )}
           </div>
         </div>
       </div>

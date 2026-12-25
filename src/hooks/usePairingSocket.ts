@@ -21,6 +21,8 @@ import type {
   AppSettings,
   DeviceRole,
   InputSource,
+  NahEffectSettings,
+  RemoteAppInfo,
   RoomPeer,
   WsClientMessage,
   WsServerMessage,
@@ -43,9 +45,19 @@ interface UsePairingSocketOptions {
   onPointerUp?: (x: number | undefined, y: number | undefined, source: InputSource) => void;
   onCursorScroll?: (dx: number, dy: number) => void;
   onVolumeSet?: (level: number, source: InputSource) => void;
-  onRemoteAction?: (action: ActionId, source: InputSource, gestureLabel: string, customLabel?: string) => void;
+  onRemoteAction?: (
+    action: ActionId,
+    source: InputSource,
+    gestureLabel: string,
+    customLabel?: string,
+    pin?: string,
+    nahEffect?: NahEffectSettings
+  ) => void;
   onTextInput?: (text: string) => void;
   onSettingsSync?: (settings: Partial<AppSettings>) => void;
+  onAppsScanRequest?: () => void;
+  onAppsList?: (apps: RemoteAppInfo[], scannedAt: number) => void;
+  onAppLaunch?: (packageName: string, label: string, aliasKey?: string) => void;
 }
 
 interface TouchAirLanWindowCallbacks {
@@ -149,13 +161,29 @@ export function usePairingSocket(options: UsePairingSocketOptions) {
         callbacksRef.current.onVolumeSet?.(data.level, data.source);
         break;
       case 'action:trigger':
-        callbacksRef.current.onRemoteAction?.(data.action, data.source, data.gestureLabel, data.customLabel);
+        callbacksRef.current.onRemoteAction?.(
+          data.action,
+          data.source,
+          data.gestureLabel,
+          data.customLabel,
+          data.pin,
+          data.nahEffect
+        );
         break;
       case 'text:input':
         callbacksRef.current.onTextInput?.(data.text);
         break;
       case 'settings:sync':
         callbacksRef.current.onSettingsSync?.(data.settings);
+        break;
+      case 'apps:scan':
+        callbacksRef.current.onAppsScanRequest?.();
+        break;
+      case 'apps:list':
+        callbacksRef.current.onAppsList?.(data.apps, data.scannedAt);
+        break;
+      case 'app:launch':
+        callbacksRef.current.onAppLaunch?.(data.packageName, data.label, data.aliasKey);
         break;
       case 'pong':
         setLatencyMs(Math.max(1, Date.now() - data.ts));

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Hand,
@@ -7,8 +7,10 @@ import {
   Sun,
   Tablet,
 } from 'lucide-react';
+import { AppLauncherPanel } from './components/AppLauncherPanel';
 import { CameraTestSandbox } from './components/CameraTestSandbox';
 import { HandTrackerCamera } from './components/HandTrackerCamera';
+import { NahPopupOverlay, type ActiveNahPopup } from './components/NahPopupOverlay';
 import { PairingModal } from './components/PairingModal';
 import { SettingsView, type SettingsSection } from './components/SettingsView';
 import { TabletWorkspace } from './components/TabletWorkspace';
@@ -24,19 +26,25 @@ import {
   dispatchNativeTextBridge,
   dispatchNativeVolumeBridge,
   generateRoomCode,
+  getAndroidInstalledApps,
   isAndroidAccessibilityEnabled,
   isAndroidCursorOverlayAttached,
   isAndroidLanBridgeAvailable,
   isAndroidNativeBridgeAvailable,
+  launchAndroidApp,
+  loadCachedRemoteApps,
   loadSavedLanHost,
   loadSavedRoomCode,
   loadSettings,
   openAndroidAccessibilitySettings,
   openAndroidOverlaySettings,
+  saveCachedRemoteApps,
   saveLanHost,
   saveRoomCode,
   saveSettings,
+  setAndroidUnlockPin,
   showAndroidCursorTest,
+  triggerHaptic,
 } from './lib/storage';
 import {
   checkGithubForUpdate,
@@ -56,7 +64,9 @@ import type {
   DeviceRole,
   ExecutedActionEvent,
   InputSource,
+  NahEffectSettings,
   NavigationTab,
+  RemoteAppInfo,
 } from './types/control';
 
 function getInitialUrlParams(): { room?: string; role?: DeviceRole; lanIp?: string } {
@@ -107,6 +117,7 @@ export default function App() {
   });
   const [recentEvents, setRecentEvents] = useState<ExecutedActionEvent[]>([]);
   const [lastActionTick, setLastActionTick] = useState<ExecutedActionEvent | null>(null);
+  const [activeNahPopup, setActiveNahPopup] = useState<ActiveNahPopup | null>(null);
   const [incomingText, setIncomingText] = useState('');
   const [volumeLevel, setVolumeLevel] = useState<number>(50);
   const [isNativeAndroid] = useState(() => isAndroidNativeBridgeAvailable());
@@ -114,6 +125,15 @@ export default function App() {
   const [cursorOverlayAttached, setCursorOverlayAttached] = useState(() => isAndroidCursorOverlayAttached());
   const [canDrawOverlays, setCanDrawOverlays] = useState(() => canAndroidDrawOverlays());
   const [accessibilityBannerDismissed, setAccessibilityBannerDismissed] = useState(false);
+
+  const [remoteAppsState, setRemoteAppsState] = useState<{ apps: RemoteAppInfo[]; scannedAt: number }>(() =>
+    loadCachedRemoteApps()
+  );
+  const [isScanningApps, setIsScanningApps] = useState(false);
+  const [scanStatusText, setScanStatusText] = useState<string | null>(null);
+  const [lastLaunchedAppLabel, setLastLaunchedAppLabel] = useState<string | null>(null);
+  const scanTimeoutRef = useRef<number | null>(null);
+  const autoScannedOnceRef = useRef(false);
 
   const [updateInfo, setUpdateInfo] = useState<GithubUpdateCheckResult | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
@@ -227,6 +247,11 @@ export default function App() {
     saveSettings(next);
   }, []);
 
+  // Keep native Android unlock PIN storage in sync on device
+  useEffect(() => {
+    setAndroidUnlockPin(settings.tabletUnlockPin || '');
+  }, [settings.tabletUnlockPin]);
+
   const isNativeLanHost = role === 'tablet' && isAndroidLanBridgeAvailable() && !settings.customServerUrl.trim();
   const shouldForwardRemoteToNative = role === 'tablet' && !isNativeLanHost;
 
@@ -236,7 +261,9 @@ export default function App() {
       source: InputSource,
       gestureLabel: string,
       customLabel?: string,
-      forwardToNative = false
+      forwardToNative = false,
+      pin?: string,
+      nahEffect?: NahEffectSettings
     ) => {
       if (action === 'none') return;
 
@@ -255,13 +282,25 @@ export default function App() {
         customLabel,
       };
 
+      const resolvedNahEffect = action === 'nah_popup' ? (nahEffect ?? settings.nahEffect) : undefined;
+      if (action === 'nah_popup' && resolvedNahEffect) {
+        setActiveNahPopup({ id: evt.id, effect: resolvedNahEffect });
+      }
+
       setLastActionTick(evt);
       setRecentEvents((prev) => [evt, ...prev].slice(0, 20));
       if (forwardToNative) {
-        dispatchNativeActionBridge({ action, source, gestureLabel, customLabel });
+        dispatchNativeActionBridge({
+          action,
+          source,
+          gestureLabel,
+          customLabel,
+          pin,
+          nahEffect: resolvedNahEffect,
+        });
       }
     },
-    []
+    [settings.nahEffect]
   );
 
   const applyCursorDeltaLocally = useCallback((dx: number, dy: number, forwardToNative = false) => {
@@ -365,8 +404,16 @@ export default function App() {
     onPointerUp: (x, y, source) => applyPointerStateLocally('up', x, y, source, shouldForwardRemoteToNative),
     onCursorScroll: (dx, dy) => applyScrollLocally(dx, dy, shouldForwardRemoteToNative),
     onVolumeSet: (level) => applyVolumeLocally(level, shouldForwardRemoteToNative),
-    onRemoteAction: (action, source, gestureLabel, customLabel) =>
-      applyActionLocally(action, source, gestureLabel, customLabel, shouldForwardRemoteToNative),
+    onRemoteAction: (action, source, gestureLabel, customLabel, pin, nahEffect) =>
+      applyActionLocally(
+        action,
+        source,
+        gestureLabel,
+        customLabel,
+        shouldForwardRemoteToNative,
+        action === 'unlock_tablet' ? pin || settings.tabletUnlockPin || undefined : undefined,
+        nahEffect
+      ),
     onTextInput: (text) => {
       setIncomingText(text);
       if (shouldForwardRemoteToNative) {
@@ -385,10 +432,54 @@ export default function App() {
               ? incoming.syncCameraMappings
               : prev.syncCameraMappings,
           customShortcutLabel: incoming.customShortcutLabel ?? prev.customShortcutLabel,
+          nahEffect: incoming.nahEffect ? { ...prev.nahEffect, ...incoming.nahEffect } : prev.nahEffect,
         };
         saveSettings(merged);
         return merged;
       });
+    },
+    onAppsScanRequest: () => {
+      if (role !== 'tablet' || isNativeLanHost) return;
+      const apps = getAndroidInstalledApps();
+      const scannedAt = Date.now();
+      if (apps.length > 0) {
+        setRemoteAppsState({ apps, scannedAt });
+        saveCachedRemoteApps(apps, scannedAt);
+      }
+      socket.sendMessage({ type: 'apps:list', apps, scannedAt });
+    },
+    onAppsList: (apps, scannedAt) => {
+      if (scanTimeoutRef.current) {
+        window.clearTimeout(scanTimeoutRef.current);
+        scanTimeoutRef.current = null;
+      }
+      setIsScanningApps(false);
+      setRemoteAppsState({ apps, scannedAt });
+      saveCachedRemoteApps(apps, scannedAt);
+      setScanStatusText(
+        apps.length > 0
+          ? `${apps.length} uygulama tarandı ve listelendi.`
+          : 'Karşı cihazda uygulama listesi alınamadı (Android APK gerekli).'
+      );
+      window.setTimeout(() => setScanStatusText(null), 3500);
+    },
+    onAppLaunch: (packageName, label, aliasKey) => {
+      const displayLabel = label || packageName || aliasKey || 'Uygulama';
+      setLastLaunchedAppLabel(displayLabel);
+      window.setTimeout(() => setLastLaunchedAppLabel((prev) => (prev === displayLabel ? null : prev)), 3000);
+      const evt: ExecutedActionEvent = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        action: 'custom_shortcut',
+        source: 'touchpad',
+        gestureLabel: 'Uygulama Aç',
+        customLabel: displayLabel,
+        timestamp: Date.now(),
+      };
+      setLastActionTick(evt);
+      setRecentEvents((prev) => [evt, ...prev].slice(0, 20));
+      if (shouldForwardRemoteToNative) {
+        launchAndroidApp(packageName, aliasKey || label);
+      }
     },
   });
 
@@ -458,9 +549,11 @@ export default function App() {
     (action: ActionId, source: InputSource, gestureLabel: string) => {
       if (action === 'none') return;
       const customLabel = action === 'custom_shortcut' ? settings.customShortcutLabel : undefined;
+      const unlockPin = action === 'unlock_tablet' && settings.tabletUnlockPin ? settings.tabletUnlockPin : undefined;
+      const nahEffect = action === 'nah_popup' ? settings.nahEffect : undefined;
       // On Tablet role or Tablet Modu camera/shortcuts, execute natively on Android; phone sends to tablet over Tailscale/LAN
       const forwardNative = role === 'tablet' || source === 'tablet_camera' || activeTab === 'tablet';
-      applyActionLocally(action, source, gestureLabel, customLabel, forwardNative);
+      applyActionLocally(action, source, gestureLabel, customLabel, forwardNative, unlockPin, nahEffect);
       if (role !== 'tablet' && source !== 'tablet_camera') {
         socket.sendMessage({
           type: 'action:trigger',
@@ -468,10 +561,20 @@ export default function App() {
           source,
           gestureLabel,
           customLabel,
+          pin: unlockPin,
+          nahEffect,
         });
       }
     },
-    [activeTab, applyActionLocally, role, settings.customShortcutLabel, socket]
+    [
+      activeTab,
+      applyActionLocally,
+      role,
+      settings.customShortcutLabel,
+      settings.nahEffect,
+      settings.tabletUnlockPin,
+      socket,
+    ]
   );
 
   const handleSendText = useCallback(
@@ -481,6 +584,100 @@ export default function App() {
     },
     [socket]
   );
+
+  const handleScanRemoteApps = useCallback(() => {
+    if (scanTimeoutRef.current) {
+      window.clearTimeout(scanTimeoutRef.current);
+      scanTimeoutRef.current = null;
+    }
+
+    if (role === 'tablet') {
+      if (!isNativeAndroid) {
+        setScanStatusText('Kurulu uygulama taraması Android APK içinde çalışır.');
+        window.setTimeout(() => setScanStatusText(null), 3200);
+        return;
+      }
+      setIsScanningApps(true);
+      const apps = getAndroidInstalledApps();
+      const scannedAt = Date.now();
+      setRemoteAppsState({ apps, scannedAt });
+      saveCachedRemoteApps(apps, scannedAt);
+      setIsScanningApps(false);
+      setScanStatusText(`${apps.length} uygulama tarandı.`);
+      window.setTimeout(() => setScanStatusText(null), 3000);
+      socket.sendMessage({ type: 'apps:list', apps, scannedAt });
+      return;
+    }
+
+    if (socket.otherPeers.length === 0) {
+      setScanStatusText('Uygulamaları taramak için önce tableti eşleştirin (Cihaz Bağla).');
+      window.setTimeout(() => setScanStatusText(null), 3500);
+      return;
+    }
+
+    setIsScanningApps(true);
+    setScanStatusText('Karşı cihazdaki uygulamalar taranıyor...');
+    socket.sendMessage({ type: 'apps:scan' });
+    scanTimeoutRef.current = window.setTimeout(() => {
+      setIsScanningApps(false);
+      setScanStatusText('Karşı cihaz yanıt vermedi. Android tablette AsafAir açık mı kontrol edin.');
+      window.setTimeout(() => setScanStatusText(null), 3800);
+    }, 4500);
+  }, [isNativeAndroid, role, socket]);
+
+  const handleLaunchRemoteApp = useCallback(
+    (packageName: string, label: string, aliasKey?: string) => {
+      triggerHaptic(settings.touchpad.hapticFeedback, 16);
+      const displayLabel = label || packageName || aliasKey || 'Uygulama';
+      setLastLaunchedAppLabel(displayLabel);
+      setScanStatusText(null);
+      window.setTimeout(() => setLastLaunchedAppLabel((prev) => (prev === displayLabel ? null : prev)), 3000);
+
+      const evt: ExecutedActionEvent = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        action: 'custom_shortcut',
+        source: 'touchpad',
+        gestureLabel: 'Uygulama Aç',
+        customLabel: displayLabel,
+        timestamp: Date.now(),
+      };
+      setLastActionTick(evt);
+      setRecentEvents((prev) => [evt, ...prev].slice(0, 20));
+
+      if (role === 'tablet') {
+        launchAndroidApp(packageName, aliasKey || label);
+      } else {
+        socket.sendMessage({
+          type: 'app:launch',
+          packageName,
+          label: displayLabel,
+          aliasKey,
+        });
+      }
+    },
+    [role, settings.touchpad.hapticFeedback, socket]
+  );
+
+  // Clean up scan timer on unmount
+  useEffect(() => {
+    return () => {
+      if (scanTimeoutRef.current) {
+        window.clearTimeout(scanTimeoutRef.current);
+      }
+    };
+  }, []);
+
+  // Automatically scan remote device apps once on initial peer connection if list is empty
+  useEffect(() => {
+    if (role === 'phone' && socket.otherPeers.length > 0 && remoteAppsState.apps.length === 0 && !autoScannedOnceRef.current) {
+      autoScannedOnceRef.current = true;
+      const t = window.setTimeout(() => {
+        socket.sendMessage({ type: 'apps:scan' });
+      }, 650);
+      return () => window.clearTimeout(t);
+    }
+    return undefined;
+  }, [remoteAppsState.apps.length, role, socket]);
 
   const handleUpdatePhoneCamera = useCallback(
     (patch: Partial<CameraTrackingSettings>) => {
@@ -516,6 +713,7 @@ export default function App() {
         tabletHandMappings: settings.tabletHandMappings,
         syncCameraMappings: settings.syncCameraMappings,
         customShortcutLabel: settings.customShortcutLabel,
+        nahEffect: settings.nahEffect,
       },
     });
   }, [settings, socket]);
@@ -739,9 +937,9 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB 1: TOUCHPAD (Full-width precision surface without simulated screen preview) */}
+        {/* TAB 1: TOUCHPAD + QUICK REMOTE APP LAUNCHER */}
         {activeTab === 'touchpad' && (
-          <div className="max-w-4xl mx-auto">
+          <div className="max-w-4xl mx-auto space-y-4">
             <TouchpadSurface
               settings={settings}
               onCursorDelta={handleCursorDelta}
@@ -750,6 +948,16 @@ export default function App() {
               onTriggerAction={handleTriggerAction}
               onSendText={handleSendText}
               onOpenSettings={() => openSettingsSection('touch')}
+            />
+            <AppLauncherPanel
+              scannedApps={remoteAppsState.apps}
+              scannedAt={remoteAppsState.scannedAt}
+              isScanning={isScanningApps}
+              scanStatusText={scanStatusText}
+              lastLaunchedLabel={lastLaunchedAppLabel}
+              targetLabel={role === 'tablet' ? 'Bu Tablet' : 'Karşı Cihaz'}
+              onScanApps={handleScanRemoteApps}
+              onLaunchApp={handleLaunchRemoteApp}
             />
           </div>
         )}
@@ -788,6 +996,13 @@ export default function App() {
             recentEvents={recentEvents}
             incomingText={incomingText}
             lastActionTick={lastActionTick}
+            scannedApps={remoteAppsState.apps}
+            scannedAt={remoteAppsState.scannedAt}
+            isScanningApps={isScanningApps}
+            scanStatusText={scanStatusText}
+            lastLaunchedAppLabel={lastLaunchedAppLabel}
+            onScanApps={handleScanRemoteApps}
+            onLaunchApp={handleLaunchRemoteApp}
             onUpdateTabletCameraSettings={handleUpdateTabletCamera}
             onTriggerAction={handleTriggerAction}
             onAirCursorMove={handleAirCursorMove}
@@ -811,6 +1026,7 @@ export default function App() {
             onCheckForUpdates={() => void handleCheckForUpdates()}
             onStartUpdateDownload={handleStartUpdateDownload}
             onInstallPendingUpdate={handleInstallPendingUpdate}
+            onPreviewNahEffect={() => handleTriggerAction('nah_popup', 'touchpad', 'Nah Efekti Önizleme')}
           />
         )}
       </main>
@@ -869,6 +1085,9 @@ export default function App() {
         onDisconnectLanHost={handleDisconnectLanHost}
         onRemoveTailscaleTarget={socket.deleteTailscaleTarget}
       />
+
+      {/* Iconic Customizable Nah Sign Pop-Up Overlay */}
+      <NahPopupOverlay popup={activeNahPopup} onDismiss={() => setActiveNahPopup(null)} />
     </div>
   );
 }

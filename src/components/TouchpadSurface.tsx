@@ -51,9 +51,16 @@ export function TouchpadSurface({
   const pointersRef = useRef<Map<number, ActivePointer>>(new Map());
   const gestureStateRef = useRef<{
     startTs: number;
+    twoFingerStartTs: number;
     maxFingers: number;
     totalTravel: number;
-    twoFingerTravel: number;
+    singleStartX: number;
+    singleStartY: number;
+    singleMaxDisp: number;
+    singleMoveArmed: boolean;
+    twoFingerStartCentroidX: number;
+    twoFingerStartCentroidY: number;
+    twoFingerMaxDisp: number;
     twoFingerDrawing: boolean;
     gestureFired: boolean;
     initialPinchDist: number | null;
@@ -63,9 +70,16 @@ export function TouchpadSurface({
     lastCentroidY: number;
   }>({
     startTs: 0,
+    twoFingerStartTs: 0,
     maxFingers: 0,
     totalTravel: 0,
-    twoFingerTravel: 0,
+    singleStartX: 0,
+    singleStartY: 0,
+    singleMaxDisp: 0,
+    singleMoveArmed: false,
+    twoFingerStartCentroidX: 0,
+    twoFingerStartCentroidY: 0,
+    twoFingerMaxDisp: 0,
     twoFingerDrawing: false,
     gestureFired: false,
     initialPinchDist: null,
@@ -82,6 +96,8 @@ export function TouchpadSurface({
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [keyboardText, setKeyboardText] = useState('');
   const feedbackTimerRef = useRef<number | null>(null);
+  const twoFingerHoldTimerRef = useRef<number | null>(null);
+  const lastTap2TsRef = useRef<number>(0);
   const pendingDeltaRef = useRef<{ dx: number; dy: number; rafId: number | null }>({
     dx: 0,
     dy: 0,
@@ -89,6 +105,13 @@ export function TouchpadSurface({
   });
   const onPointerStateRef = useRef(onPointerStateChange);
   onPointerStateRef.current = onPointerStateChange;
+
+  const clearTwoFingerHoldTimer = useCallback(() => {
+    if (twoFingerHoldTimerRef.current !== null) {
+      window.clearTimeout(twoFingerHoldTimerRef.current);
+      twoFingerHoldTimerRef.current = null;
+    }
+  }, []);
 
   const flushPendingCursorDelta = useCallback(() => {
     const pending = pendingDeltaRef.current;
@@ -105,24 +128,37 @@ export function TouchpadSurface({
     }
   }, [onCursorDelta]);
 
+  const engageTwoFingerDraw = useCallback(() => {
+    const gs = gestureStateRef.current;
+    if (gs.twoFingerDrawing || gs.gestureFired || pointersRef.current.size !== 2) return;
+    clearTwoFingerHoldTimer();
+    flushPendingCursorDelta();
+    gs.twoFingerDrawing = true;
+    setTwoFingerDrawing(true);
+    triggerHaptic(settings.touchpad.hapticFeedback, 10);
+    onPointerStateRef.current('down', undefined, undefined, 'touchpad');
+  }, [clearTwoFingerHoldTimer, flushPendingCursorDelta, settings.touchpad.hapticFeedback]);
+
   const endTwoFingerDrawIfActive = useCallback(() => {
+    clearTwoFingerHoldTimer();
     const gs = gestureStateRef.current;
     if (!gs.twoFingerDrawing) return;
     flushPendingCursorDelta();
     gs.twoFingerDrawing = false;
     setTwoFingerDrawing(false);
     onPointerStateRef.current('up', undefined, undefined, 'touchpad');
-  }, [flushPendingCursorDelta]);
+  }, [clearTwoFingerHoldTimer, flushPendingCursorDelta]);
 
   useEffect(() => {
     return () => {
+      clearTwoFingerHoldTimer();
       endTwoFingerDrawIfActive();
       if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
       if (pendingDeltaRef.current.rafId !== null) {
         window.cancelAnimationFrame(pendingDeltaRef.current.rafId);
       }
     };
-  }, [endTwoFingerDrawIfActive]);
+  }, [clearTwoFingerHoldTimer, endTwoFingerDrawIfActive]);
 
   const queueCursorDelta = useCallback(
     (dx: number, dy: number) => {
@@ -164,6 +200,9 @@ export function TouchpadSurface({
       if (actionId === 'drag_lock') {
         setDragLocked((prev) => !prev);
       }
+      if (gestureId === 'tap_2') {
+        lastTap2TsRef.current = performance.now();
+      }
       triggerHaptic(settings.touchpad.hapticFeedback, gestureId.startsWith('tap_') ? 12 : [14, 24, 14]);
       showFeedback(`${gestureLabel} → ${displayAction}`);
       onTriggerAction(actionId, 'touchpad', gestureLabel);
@@ -203,13 +242,22 @@ export function TouchpadSurface({
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
     const map = pointersRef.current;
+    const now = performance.now();
 
     if (map.size === 0) {
+      clearTwoFingerHoldTimer();
       gestureStateRef.current = {
-        startTs: performance.now(),
+        startTs: now,
+        twoFingerStartTs: 0,
         maxFingers: 1,
         totalTravel: 0,
-        twoFingerTravel: 0,
+        singleStartX: e.clientX,
+        singleStartY: e.clientY,
+        singleMaxDisp: 0,
+        singleMoveArmed: false,
+        twoFingerStartCentroidX: e.clientX,
+        twoFingerStartCentroidY: e.clientY,
+        twoFingerMaxDisp: 0,
         twoFingerDrawing: false,
         gestureFired: false,
         initialPinchDist: null,
@@ -232,8 +280,11 @@ export function TouchpadSurface({
     gs.maxFingers = Math.max(gs.maxFingers, map.size);
 
     // If a 3rd finger joins mid-draw, cleanly lift held touch first
-    if (map.size >= 3 && gs.twoFingerDrawing) {
-      endTwoFingerDrawIfActive();
+    if (map.size >= 3) {
+      clearTwoFingerHoldTimer();
+      if (gs.twoFingerDrawing) {
+        endTwoFingerDrawIfActive();
+      }
     }
 
     const centroid = getCentroid(map);
@@ -243,8 +294,26 @@ export function TouchpadSurface({
     gs.lastCentroidY = centroid.y;
 
     if (map.size === 2) {
+      // Drop any queued single-finger micro-nudge from the 20-50ms gap before finger 2 landed
+      pendingDeltaRef.current.dx = 0;
+      pendingDeltaRef.current.dy = 0;
+      gs.twoFingerStartTs = now;
+      gs.twoFingerStartCentroidX = centroid.x;
+      gs.twoFingerStartCentroidY = centroid.y;
+      gs.twoFingerMaxDisp = 0;
       gs.initialPinchDist = getPinchDistance(map);
-      gs.twoFingerTravel = 0;
+
+      // Stationary 2-finger press-and-hold (380ms) still activates draw/hold,
+      // while any normal 2-finger tap (< 360ms) fires tap_2 cleanly without interference!
+      clearTwoFingerHoldTimer();
+      if ((settings.touchpad.twoFingerDrawMode ?? true) && !gs.gestureFired && !gs.twoFingerDrawing) {
+        twoFingerHoldTimerRef.current = window.setTimeout(() => {
+          twoFingerHoldTimerRef.current = null;
+          if (pointersRef.current.size === 2 && !gestureStateRef.current.gestureFired) {
+            engageTwoFingerDraw();
+          }
+        }, 380);
+      }
     }
 
     syncVisualPointers();
@@ -269,6 +338,22 @@ export function TouchpadSurface({
       const speed = Math.hypot(rawDx, rawDy);
       gs.totalTravel += speed;
 
+      const netSingleDisp = Math.hypot(e.clientX - gs.singleStartX, e.clientY - gs.singleStartY);
+      if (netSingleDisp > gs.singleMaxDisp) {
+        gs.singleMaxDisp = netSingleDisp;
+      }
+
+      // Brief 45ms / 4px landing deadzone prevents 2-finger taps from nudging the cursor
+      // when finger 1 touches the glass a fraction of a second before finger 2.
+      if (!gs.singleMoveArmed) {
+        if (netSingleDisp >= 4 || performance.now() - gs.startTs >= 55) {
+          gs.singleMoveArmed = true;
+        } else {
+          syncVisualPointers();
+          return;
+        }
+      }
+
       // Subtle pointer acceleration for crisp precision + fast cross-screen sweep
       const accel = 1 + Math.min(0.85, speed * 0.035);
       const scale = settings.touchpad.sensitivity * accel;
@@ -283,13 +368,21 @@ export function TouchpadSurface({
       gs.lastCentroidY = centroid.y;
       const stepDist = Math.hypot(dCx, dCy);
       gs.totalTravel += stepDist;
-      gs.twoFingerTravel += stepDist;
 
-      // Pinch zoom only before draw/drag mode engages
+      const netTwoDisp = Math.hypot(
+        centroid.x - gs.twoFingerStartCentroidX,
+        centroid.y - gs.twoFingerStartCentroidY
+      );
+      if (netTwoDisp > gs.twoFingerMaxDisp) {
+        gs.twoFingerMaxDisp = netTwoDisp;
+      }
+
+      // Pinch zoom only before draw/drag mode engages (requires finger distance change to dominate centroid shift)
       const currentPinch = getPinchDistance(map);
-      if (currentPinch !== null && gs.initialPinchDist !== null && !gs.gestureFired && !gs.twoFingerDrawing) {
+      if (currentPinch !== null && gs.initialPinchDist !== null && !gs.twoFingerDrawing) {
         const pinchDelta = currentPinch - gs.initialPinchDist;
-        if (Math.abs(pinchDelta) > 48) {
+        if (Math.abs(pinchDelta) >= 36 && Math.abs(pinchDelta) >= netTwoDisp * 1.1) {
+          clearTwoFingerHoldTimer();
           gs.gestureFired = true;
           gs.initialPinchDist = currentPinch;
           fireTouchGesture(pinchDelta > 0 ? 'pinch_out' : 'pinch_in');
@@ -301,24 +394,27 @@ export function TouchpadSurface({
       if (!gs.gestureFired) {
         const isDrawMode = settings.touchpad.twoFingerDrawMode ?? true;
         if (isDrawMode) {
-          // 2-Finger Draw / Continuous Press-and-Hold Move Mode (Samsung Notes, 3D rotate, drag)
-          if (!gs.twoFingerDrawing && gs.twoFingerTravel >= 4) {
-            flushPendingCursorDelta();
-            gs.twoFingerDrawing = true;
-            setTwoFingerDrawing(true);
-            triggerHaptic(settings.touchpad.hapticFeedback, 10);
-            onPointerStateChange('down', undefined, undefined, 'touchpad');
+          // Engage 2-Finger Draw / Drag ONLY after deliberate >= 14px net displacement (never on a 2-finger tap!)
+          if (!gs.twoFingerDrawing && netTwoDisp >= 14) {
+            engageTwoFingerDraw();
           }
           if (gs.twoFingerDrawing && (Math.abs(dCx) > 0.15 || Math.abs(dCy) > 0.15)) {
             const drawAccel = 1 + Math.min(0.35, stepDist * 0.015);
             const drawScale = settings.touchpad.sensitivity * drawAccel;
             queueCursorDelta(dCx * drawScale, dCy * drawScale);
           }
-        } else if (Math.abs(dCx) > 0.6 || Math.abs(dCy) > 0.6) {
+        } else if (netTwoDisp >= 10 && (Math.abs(dCx) > 0.5 || Math.abs(dCy) > 0.5)) {
+          clearTwoFingerHoldTimer();
+          gs.gestureFired = true;
           const dir = settings.touchpad.naturalScroll ? 1 : -1;
           const speed = settings.touchpad.scrollSpeed * 1.4;
           onScroll(dCx * speed * dir, dCy * speed * dir);
         }
+      } else if (!(settings.touchpad.twoFingerDrawMode ?? true) && (Math.abs(dCx) > 0.5 || Math.abs(dCy) > 0.5)) {
+        // Continue smooth 2-finger scrolling once scroll gesture has started
+        const dir = settings.touchpad.naturalScroll ? 1 : -1;
+        const speed = settings.touchpad.scrollSpeed * 1.4;
+        onScroll(dCx * speed * dir, dCy * speed * dir);
       }
     } else if ((count === 3 || count === 4) && !gs.gestureFired) {
       const centroid = getCentroid(map);
@@ -349,27 +445,38 @@ export function TouchpadSurface({
     map.delete(e.pointerId);
     const gs = gestureStateRef.current;
 
-    // Immediately lift held pen/finger when user lifts either finger from 2-finger draw mode
-    if (map.size < 2 && gs.twoFingerDrawing) {
-      endTwoFingerDrawIfActive();
-      gs.gestureFired = true; // Prevent accidental tap_2 after lifting
+    if (map.size < 2) {
+      clearTwoFingerHoldTimer();
+      // Immediately lift held pen/finger when user lifts either finger from 2-finger draw mode
+      if (gs.twoFingerDrawing) {
+        endTwoFingerDrawIfActive();
+        gs.gestureFired = true; // Prevent accidental tap_2 after drawing/dragging
+      }
     }
 
     if (map.size === 0) {
-      const elapsed = performance.now() - gs.startTs;
-      if (!gs.gestureFired && elapsed < 290 && gs.totalTravel < 18) {
-        if (gs.maxFingers === 1 && settings.touchpad.tapToClick) {
+      const now = performance.now();
+      const elapsed = now - gs.startTs;
+      if (!gs.gestureFired) {
+        if (gs.maxFingers === 1 && settings.touchpad.tapToClick && elapsed < 280 && gs.singleMaxDisp < 14) {
           fireTouchGesture('tap_1');
-        } else if (gs.maxFingers === 2) {
+        } else if (
+          gs.maxFingers === 2 &&
+          gs.twoFingerStartTs > 0 &&
+          now - gs.twoFingerStartTs < 380 &&
+          elapsed < 460 &&
+          gs.twoFingerMaxDisp < 22
+        ) {
           fireTouchGesture('tap_2');
-        } else if (gs.maxFingers === 3) {
+        } else if (gs.maxFingers === 3 && elapsed < 380 && gs.totalTravel < 28) {
           fireTouchGesture('tap_3');
-        } else if (gs.maxFingers >= 4) {
+        } else if (gs.maxFingers >= 4 && elapsed < 420 && gs.totalTravel < 32) {
           fireTouchGesture('tap_4');
         }
       }
       gs.initialPinchDist = null;
-      gs.twoFingerTravel = 0;
+      gs.twoFingerMaxDisp = 0;
+      gs.twoFingerStartTs = 0;
     }
 
     syncVisualPointers();
@@ -401,7 +508,9 @@ export function TouchpadSurface({
         onWheel={handleWheel}
         onContextMenu={(e) => {
           e.preventDefault();
-          fireTouchGesture('tap_2');
+          if (pointersRef.current.size === 0 && performance.now() - lastTap2TsRef.current > 450) {
+            fireTouchGesture('tap_2');
+          }
         }}
         role="application"
         aria-label="Çoklu parmak destekli dokunmatik yüzey"

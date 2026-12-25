@@ -237,6 +237,7 @@ function ensureManifestPermissionsAndService() {
     '<uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />',
     '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
     '<uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />',
+    '<uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />',
     '<uses-feature android:name="android.hardware.camera" android:required="false" />',
     '<uses-feature android:name="android.hardware.camera.front" android:required="false" />',
     '<uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />',
@@ -245,6 +246,18 @@ function ensureManifestPermissionsAndService() {
   const missing = permissions.filter((entry) => !xml.includes(entry));
   if (missing.length > 0) {
     xml = xml.replace(/<application\b/, `${missing.join('\n    ')}\n\n    <application`);
+  }
+
+  if (!xml.includes('<queries>')) {
+    const queriesBlock = `<queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <application`;
+    xml = xml.replace(/<application\b/, queriesBlock);
   }
 
   if (!xml.includes('android:usesCleartextTraffic')) {
@@ -522,9 +535,14 @@ function writeAccessibilityServiceJava(packageDir, packageLine) {
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
+import android.app.KeyguardManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -533,25 +551,42 @@ import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Point;
 import android.graphics.Rect;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.hardware.display.DisplayManager;
 import android.media.AudioManager;
+import android.media.ToneGenerator;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
+import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.animation.OvershootInterpolator;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /**
  * Full system-wide Android tablet controller for AsafAir:
@@ -579,6 +614,9 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private static volatile float clickPulseX = 0.5f;
     private static volatile float clickPulseY = 0.5f;
     private static volatile boolean overlayAttachedGlobal = false;
+    private static final String PREFS_NAME = "asafair_prefs";
+    private static final String KEY_UNLOCK_PIN = "tablet_unlock_pin";
+    private static volatile String cachedUnlockPin = "";
 
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
     private static final long CURSOR_IDLE_HIDE_MS = 90000L;
@@ -600,6 +638,9 @@ public class TouchAirAccessibilityService extends AccessibilityService {
     private WindowManager overlayWindowManager;
     private FullScreenCursorView cursorView;
     private boolean overlayAttached = false;
+    private View nahBannerView = null;
+    private WindowManager nahBannerWm = null;
+    private final Runnable removeNahBannerRunnable = this::removeSystemNahBannerInternal;
 
     // Event-driven continuous touch-drag gesture state (Android 8.0+ / API 26+ StrokeDescription.continueStroke)
     // Keeps finger cleanly held down with ZERO dummy stationary strokes and ZERO restart click-spam.
@@ -992,6 +1033,7 @@ public class TouchAirAccessibilityService extends AccessibilityService {
 
     private void detachCursorOverlay() {
         mainHandler.removeCallbacks(hideCursorRunnable);
+        removeSystemNahBannerInternal();
         if (overlayAttached && overlayWindowManager != null && cursorView != null) {
             try {
                 overlayWindowManager.removeViewImmediate(cursorView);
@@ -1002,6 +1044,202 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         overlayAttachedGlobal = false;
         cursorView = null;
         overlayWindowManager = null;
+    }
+
+    private void removeSystemNahBannerInternal() {
+        mainHandler.removeCallbacks(removeNahBannerRunnable);
+        if (nahBannerView != null && nahBannerWm != null) {
+            try {
+                nahBannerWm.removeViewImmediate(nahBannerView);
+            } catch (Exception ignored) {
+            }
+        }
+        nahBannerView = null;
+        nahBannerWm = null;
+    }
+
+    private void showSystemNahBanner(JSONObject effectJson) {
+        removeSystemNahBannerInternal();
+
+        String preset = effectJson != null ? effectJson.optString("preset", "nah_stamp") : "nah_stamp";
+        String headline = effectJson != null ? effectJson.optString("headline", "NAH ALIRSIN!").trim() : "NAH ALIRSIN!";
+        if (headline.isEmpty()) headline = "NAH ALIRSIN!";
+        String subtitle = effectJson != null ? effectJson.optString("subtitle", "İstek anında reddedildi").trim() : "İstek anında reddedildi";
+        String colorKey = effectJson != null ? effectJson.optString("color", "crimson") : "crimson";
+        int durationMs = effectJson != null ? effectJson.optInt("durationMs", 2400) : 2400;
+        durationMs = Math.max(1200, Math.min(5000, durationMs));
+        boolean soundEnabled = effectJson == null || effectJson.optBoolean("soundEnabled", true);
+
+        int accentColor;
+        int darkBgColor;
+        switch (colorKey) {
+            case "amber":
+                accentColor = Color.rgb(245, 158, 11);
+                darkBgColor = Color.argb(242, 24, 18, 10);
+                break;
+            case "emerald":
+                accentColor = Color.rgb(16, 185, 129);
+                darkBgColor = Color.argb(242, 8, 24, 19);
+                break;
+            case "violet":
+                accentColor = Color.rgb(139, 92, 246);
+                darkBgColor = Color.argb(242, 20, 12, 32);
+                break;
+            default:
+                accentColor = Color.rgb(244, 63, 94);
+                darkBgColor = Color.argb(242, 26, 10, 15);
+                break;
+        }
+
+        String badgeText;
+        switch (preset) {
+            case "error_403":
+                badgeText = "HATA 403 · YETKİ REDDEDİLDİ";
+                break;
+            case "confetti_troll":
+                badgeText = "SÜRPRİZ YANIT · NAH!";
+                break;
+            case "custom":
+                badgeText = "ASAFAIR · ÖZEL EKRAN EFEKTİ";
+                break;
+            default:
+                badgeText = "RESMİ ONAY · NAH DAMGASI";
+                break;
+        }
+
+        if (soundEnabled) {
+            try {
+                final ToneGenerator tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 80);
+                int toneType = "error_403".equals(preset)
+                    ? ToneGenerator.TONE_PROP_NACK
+                    : ("confetti_troll".equals(preset) ? ToneGenerator.TONE_PROP_ACK : ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD);
+                tone.startTone(toneType, 220);
+                mainHandler.postDelayed(() -> {
+                    try {
+                        tone.release();
+                    } catch (Exception ignored) {
+                    }
+                }, 360);
+            } catch (Exception ignored) {
+            }
+        }
+
+        Context viewCtx = this;
+        WindowManager wm = overlayWindowManager != null
+            ? overlayWindowManager
+            : (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+        int windowType = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                DisplayManager dm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+                Display display = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+                if (display != null) {
+                    viewCtx = createDisplayContext(display)
+                        .createWindowContext(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, null);
+                    wm = (WindowManager) viewCtx.getSystemService(Context.WINDOW_SERVICE);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        if (wm == null) return;
+
+        float d = viewCtx.getResources().getDisplayMetrics().density;
+        LinearLayout card = new LinearLayout(viewCtx);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        int padH = Math.round(28 * d);
+        int padV = Math.round(22 * d);
+        card.setPadding(padH, padV, padH, padV);
+
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(darkBgColor);
+        bg.setCornerRadius(24 * d);
+        bg.setStroke(Math.round(3.5f * d), accentColor);
+        card.setBackground(bg);
+
+        TextView badgeTv = new TextView(viewCtx);
+        badgeTv.setText(badgeText);
+        badgeTv.setTextColor(accentColor);
+        badgeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        badgeTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        badgeTv.setGravity(Gravity.CENTER);
+        card.addView(badgeTv);
+
+        TextView headTv = new TextView(viewCtx);
+        headTv.setText(headline.toUpperCase(Locale.forLanguageTag("tr")));
+        headTv.setTextColor(Color.WHITE);
+        headTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f);
+        headTv.setTypeface(Typeface.DEFAULT_BOLD);
+        headTv.setGravity(Gravity.CENTER);
+        headTv.setPadding(0, Math.round(8 * d), 0, Math.round(4 * d));
+        card.addView(headTv);
+
+        if (!subtitle.isEmpty()) {
+            TextView subTv = new TextView(viewCtx);
+            subTv.setText(subtitle);
+            subTv.setTextColor(Color.argb(225, 226, 232, 240));
+            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            subTv.setGravity(Gravity.CENTER);
+            card.addView(subTv);
+        }
+
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            windowType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        );
+        params.gravity = Gravity.CENTER;
+
+        boolean attached = false;
+        try {
+            wm.addView(card, params);
+            attached = true;
+        } catch (Exception ignored) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Settings.canDrawOverlays(this)) {
+                try {
+                    WindowManager appWm = (WindowManager) getApplicationContext().getSystemService(Context.WINDOW_SERVICE);
+                    params.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
+                    if (appWm != null) {
+                        appWm.addView(card, params);
+                        wm = appWm;
+                        attached = true;
+                    }
+                } catch (Exception ignored2) {
+                }
+            }
+        }
+
+        if (!attached) return;
+
+        nahBannerView = card;
+        nahBannerWm = wm;
+
+        card.setScaleX(1.75f);
+        card.setScaleY(1.75f);
+        card.setAlpha(0f);
+        card.setRotation("nah_stamp".equals(preset) ? -6f : 0f);
+        card.animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .alpha(1f)
+            .rotation("nah_stamp".equals(preset) ? -2f : 0f)
+            .setDuration(260)
+            .setInterpolator(new OvershootInterpolator(1.3f))
+            .start();
+
+        final int fadeOutAt = Math.max(850, durationMs - 260);
+        mainHandler.postDelayed(() -> {
+            if (nahBannerView == card) {
+                card.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f).setDuration(240).start();
+            }
+        }, fadeOutAt);
+        mainHandler.postDelayed(removeNahBannerRunnable, durationMs);
     }
 
     private void scheduleIdleHide() {
@@ -1413,7 +1651,50 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         }
     }
 
+    public static void setUnlockPin(Context context, String pin) {
+        String clean = pin != null ? pin.trim() : "";
+        if (clean.length() > 32) {
+            clean = clean.substring(0, 32);
+        }
+        cachedUnlockPin = clean;
+        if (context != null) {
+            try {
+                SharedPreferences prefs = context.getApplicationContext()
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                prefs.edit().putString(KEY_UNLOCK_PIN, clean).apply();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    public static String getUnlockPin(Context context) {
+        if (cachedUnlockPin != null && !cachedUnlockPin.isEmpty()) {
+            return cachedUnlockPin;
+        }
+        if (context != null) {
+            try {
+                SharedPreferences prefs = context.getApplicationContext()
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                String saved = prefs.getString(KEY_UNLOCK_PIN, "");
+                if (saved != null) {
+                    cachedUnlockPin = saved.trim();
+                    return cachedUnlockPin;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return "";
+    }
+
     public static void executeAction(Context context, String action) {
+        executeAction(context, action, null, null);
+    }
+
+    public static void executeAction(Context context, String action, String extraPin) {
+        executeAction(context, action, extraPin, null);
+    }
+
+    public static void executeAction(Context context, String action, String extraPin, JSONObject nahEffectJson) {
         if (action == null || action.isEmpty()) return;
 
         AudioManager audio = context != null ? (AudioManager) context.getSystemService(Context.AUDIO_SERVICE) : null;
@@ -1444,6 +1725,9 @@ public class TouchAirAccessibilityService extends AccessibilityService {
 
         final TouchAirAccessibilityService svc = instance;
         if (svc == null) return;
+        final String resolvedPin = (extraPin != null && !extraPin.trim().isEmpty())
+            ? extraPin.trim()
+            : getUnlockPin(context != null ? context : svc);
 
         mainHandler.post(() -> {
             switch (action) {
@@ -1474,6 +1758,9 @@ public class TouchAirAccessibilityService extends AccessibilityService {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                         svc.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
                     }
+                    break;
+                case "unlock_tablet":
+                    svc.performAutoUnlock(context != null ? context : svc, resolvedPin);
                     break;
                 case "toggle_laser":
                     laserMode = !laserMode;
@@ -1538,6 +1825,9 @@ public class TouchAirAccessibilityService extends AccessibilityService {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                         svc.performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS);
                     }
+                    break;
+                case "nah_popup":
+                    svc.showSystemNahBanner(nahEffectJson);
                     break;
                 default:
                     break;
@@ -1644,6 +1934,548 @@ public class TouchAirAccessibilityService extends AccessibilityService {
         GestureDescription.Builder builder = new GestureDescription.Builder();
         builder.addStroke(new GestureDescription.StrokeDescription(path, 0, durationMs));
         dispatchGesture(builder.build(), null, null);
+    }
+
+    private void performTapAtPx(float px, float py, long durationMs) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+        Path path = new Path();
+        path.moveTo(px, py);
+        GestureDescription.Builder builder = new GestureDescription.Builder();
+        builder.addStroke(new GestureDescription.StrokeDescription(path, 0, durationMs));
+        dispatchGesture(builder.build(), null, null);
+    }
+
+    private List<AccessibilityNodeInfo> collectAllAccessibleNodes() {
+        List<AccessibilityNodeInfo> all = new ArrayList<>();
+        ArrayDeque<AccessibilityNodeInfo> queue = new ArrayDeque<>();
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                List<AccessibilityWindowInfo> windows = getWindows();
+                if (windows != null) {
+                    for (AccessibilityWindowInfo win : windows) {
+                        if (win == null) continue;
+                        AccessibilityNodeInfo root = win.getRoot();
+                        if (root != null) {
+                            queue.add(root);
+                        }
+                    }
+                }
+            }
+            if (queue.isEmpty()) {
+                AccessibilityNodeInfo active = getRootInActiveWindow();
+                if (active != null) {
+                    queue.add(active);
+                }
+            }
+            int visited = 0;
+            while (!queue.isEmpty() && visited < 400) {
+                AccessibilityNodeInfo node = queue.poll();
+                if (node == null) continue;
+                visited++;
+                all.add(node);
+                int count = node.getChildCount();
+                for (int i = 0; i < count; i++) {
+                    AccessibilityNodeInfo child = node.getChild(i);
+                    if (child != null) {
+                        queue.add(child);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return all;
+    }
+
+    private boolean clickOrTapNode(AccessibilityNodeInfo node) {
+        if (node == null) return false;
+        try {
+            if (node.isClickable() && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return true;
+            }
+            AccessibilityNodeInfo parent = node.getParent();
+            int depth = 0;
+            while (parent != null && depth < 3) {
+                if (parent.isClickable() && parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    return true;
+                }
+                parent = parent.getParent();
+                depth++;
+            }
+            Rect bounds = new Rect();
+            node.getBoundsInScreen(bounds);
+            if (!bounds.isEmpty() && bounds.width() > 4 && bounds.height() > 4) {
+                performTapAtPx(bounds.exactCenterX(), bounds.exactCenterY(), 45);
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private AccessibilityNodeInfo findKeypadDigitNode(List<AccessibilityNodeInfo> nodes, char digit) {
+        String dStr = String.valueOf(digit);
+        String idExact1 = "key" + digit;
+        String idExact2 = "digit_" + digit;
+        String idExact3 = "pin_key_" + digit;
+        AccessibilityNodeInfo fallbackMatch = null;
+
+        for (AccessibilityNodeInfo node : nodes) {
+            if (node == null || !node.isVisibleToUser()) continue;
+            String resId = node.getViewIdResourceName();
+            if (resId != null) {
+                String lowerId = resId.toLowerCase(Locale.US);
+                if (lowerId.endsWith("/" + idExact1) || lowerId.endsWith("/" + idExact2)
+                    || lowerId.endsWith("/" + idExact3) || lowerId.endsWith(":id/" + idExact1)) {
+                    return node;
+                }
+            }
+            CharSequence textCs = node.getText();
+            if (textCs != null) {
+                String t = textCs.toString().trim();
+                if (t.equals(dStr)) {
+                    fallbackMatch = node;
+                }
+            }
+            CharSequence descCs = node.getContentDescription();
+            if (descCs != null && fallbackMatch == null) {
+                String desc = descCs.toString().trim();
+                if (desc.equals(dStr) || desc.startsWith(dStr + " ") || desc.startsWith(dStr + ",")) {
+                    fallbackMatch = node;
+                }
+            }
+        }
+        return fallbackMatch;
+    }
+
+    private AccessibilityNodeInfo findLockConfirmNode(List<AccessibilityNodeInfo> nodes) {
+        for (AccessibilityNodeInfo node : nodes) {
+            if (node == null || !node.isVisibleToUser()) continue;
+            String resId = node.getViewIdResourceName();
+            if (resId != null) {
+                String lower = resId.toLowerCase(Locale.US);
+                if (lower.contains("key_enter") || lower.contains("pin_ok") || lower.contains("ok_button")
+                    || lower.contains("confirm") || lower.endsWith("/enter") || lower.endsWith("/ok")) {
+                    return node;
+                }
+            }
+            CharSequence textCs = node.getText();
+            String t = textCs != null ? textCs.toString().trim().toLowerCase(Locale.US) : "";
+            CharSequence descCs = node.getContentDescription();
+            String d = descCs != null ? descCs.toString().trim().toLowerCase(Locale.US) : "";
+            if (t.equals("ok") || t.equals("tamam") || t.equals("enter") || t.equals("done")
+                || t.equals("bitti") || t.equals("ileri") || t.equals("next")
+                || d.contains("enter") || d.contains("tamam") || d.contains("confirm") || d.equals("ok")
+                || d.contains("done") || d.contains("onayla")) {
+                return node;
+            }
+        }
+        return null;
+    }
+
+    private AccessibilityNodeInfo findLockPasswordField(List<AccessibilityNodeInfo> nodes) {
+        for (AccessibilityNodeInfo node : nodes) {
+            if (node == null || !node.isVisibleToUser()) continue;
+            String cls = node.getClassName() != null ? node.getClassName().toString() : "";
+            if ((node.isEditable() || cls.contains("EditText")) && (node.isPassword() || cls.contains("EditText"))) {
+                return node;
+            }
+        }
+        return null;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void performAutoUnlock(Context context, String pin) {
+        try {
+            // 1. Wake screen immediately so keyguard is interactive
+            PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                try {
+                    PowerManager.WakeLock wl = pm.newWakeLock(
+                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                        "AsafAir::UnlockWake"
+                    );
+                    wl.acquire(5500L);
+                } catch (Exception ignored) {
+                }
+            }
+
+            final KeyguardManager km = (KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
+            final boolean isLocked = km == null || km.isKeyguardLocked();
+            if (!isLocked) {
+                return;
+            }
+
+            // 2. Swipe up after display wakes to expose PIN keypad / password input
+            mainHandler.postDelayed(() -> performSwipe(0.50f, 0.85f, 0.50f, 0.24f, 280), 420L);
+
+            if (pin == null || pin.isEmpty()) {
+                return;
+            }
+
+            // 3. Enter PIN digits sequentially OR populate password field once keypad appears
+            final String cleanPin = pin.trim();
+            mainHandler.postDelayed(() -> {
+                List<AccessibilityNodeInfo> nodes = collectAllAccessibleNodes();
+                boolean allDigits = true;
+                for (int i = 0; i < cleanPin.length(); i++) {
+                    if (!Character.isDigit(cleanPin.charAt(i))) {
+                        allDigits = false;
+                        break;
+                    }
+                }
+
+                AccessibilityNodeInfo firstDigitNode = allDigits && cleanPin.length() > 0
+                    ? findKeypadDigitNode(nodes, cleanPin.charAt(0))
+                    : null;
+
+                // Password / alphanumeric fallback when EditText is present and keypad digits aren't matched
+                if (!allDigits || firstDigitNode == null) {
+                    AccessibilityNodeInfo pwdField = findLockPasswordField(nodes);
+                    if (pwdField != null) {
+                        try {
+                            pwdField.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                            Bundle args = new Bundle();
+                            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, cleanPin);
+                            pwdField.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                            mainHandler.postDelayed(() -> {
+                                List<AccessibilityNodeInfo> latest = collectAllAccessibleNodes();
+                                AccessibilityNodeInfo confirm = findLockConfirmNode(latest);
+                                if (confirm != null) {
+                                    clickOrTapNode(confirm);
+                                }
+                            }, 240L);
+                        } catch (Exception ignored) {
+                        }
+                        return;
+                    }
+                }
+
+                // Numeric PIN keypad sequential tapping
+                final long stepDelayMs = 185L;
+                for (int i = 0; i < cleanPin.length(); i++) {
+                    final char digit = cleanPin.charAt(i);
+                    mainHandler.postDelayed(() -> {
+                        List<AccessibilityNodeInfo> currentNodes = collectAllAccessibleNodes();
+                        AccessibilityNodeInfo keyNode = findKeypadDigitNode(currentNodes, digit);
+                        if (keyNode != null) {
+                            clickOrTapNode(keyNode);
+                        }
+                    }, i * stepDelayMs);
+                }
+
+                // Tap Confirm / Enter key if keyguard is still locked after last digit
+                long confirmDelay = cleanPin.length() * stepDelayMs + 240L;
+                mainHandler.postDelayed(() -> {
+                    try {
+                        if (km != null && !km.isKeyguardLocked()) return;
+                        List<AccessibilityNodeInfo> latest = collectAllAccessibleNodes();
+                        AccessibilityNodeInfo confirm = findLockConfirmNode(latest);
+                        if (confirm != null) {
+                            clickOrTapNode(confirm);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }, confirmDelay);
+            }, 1150L);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String classifyAppCategory(String pkg, String label) {
+        String p = pkg.toLowerCase(Locale.US);
+        String l = label.toLowerCase(Locale.US);
+        if (p.contains("notes") || p.contains("keep") || p.contains("memo") || p.contains("onenote")
+            || p.contains("notion") || p.contains("evernote") || p.contains("goodnotes")
+            || p.contains("notepad") || p.contains("docs") || p.contains("word")
+            || l.contains("notlar") || l.contains("note") || l.contains("keep")) {
+            return "notes";
+        }
+        if (p.contains("youtube") || p.contains("spotify") || p.contains("netflix") || p.contains("disney")
+            || p.contains("twitch") || p.contains("music") || p.contains("gallery") || p.contains("photos")
+            || p.contains("video") || p.contains("primevideo") || p.contains("camera")
+            || l.contains("galeri") || l.contains("kamera") || l.contains("müzik") || l.contains("muzik")) {
+            return "media";
+        }
+        if (p.contains("whatsapp") || p.contains("telegram") || p.contains("instagram") || p.contains("discord")
+            || p.contains("tiktok") || p.contains("messenger") || p.contains("twitter") || p.contains("zoom")
+            || p.contains("teams") || p.contains("tachyon") || p.contains("meetings")) {
+            return "social";
+        }
+        if (p.contains("googlequicksearchbox") || p.contains("chrome") || p.contains("sbrowser")
+            || p.contains("firefox") || p.contains("emmx") || p.contains("gm") || p.contains("maps")
+            || p.contains("vending") || p.contains("settings") || l.contains("ayarlar")) {
+            return "core";
+        }
+        if (p.contains("files") || p.contains("myfiles") || p.contains("documentsui") || p.contains("calc")
+            || p.contains("calendar") || p.contains("clock") || p.contains("deskclock") || p.contains("translate")
+            || l.contains("dosya") || l.contains("hesap") || l.contains("takvim") || l.contains("saat")) {
+            return "tools";
+        }
+        return "other";
+    }
+
+    private static int getAppPriority(String pkg, String label) {
+        String p = pkg.toLowerCase(Locale.US);
+        String l = label.toLowerCase(Locale.US);
+        if (p.equals("com.google.android.googlequicksearchbox")) return 1;
+        if (p.equals("com.android.chrome")) return 2;
+        if (p.equals("com.google.android.youtube")) return 3;
+        if (p.equals("com.whatsapp") || p.equals("com.whatsapp.w4b")) return 4;
+        if (p.contains("samsung.android.app.notes") || p.equals("com.google.android.keep")
+            || p.contains("miui.notes") || p.contains("onenote") || p.equals("notion.id")
+            || l.equals("notlar") || l.equals("notes")) return 5;
+        if (p.equals("com.spotify.music")) return 6;
+        if (p.contains("gallery") || p.equals("com.google.android.apps.photos")) return 7;
+        if (p.equals("com.android.settings")) return 8;
+        if (p.equals("com.netflix.mediaclient")) return 9;
+        if (p.equals("com.google.android.gm")) return 10;
+        if (p.equals("com.google.android.apps.maps")) return 11;
+        if (p.contains("myfiles") || p.contains("nbu.files") || p.contains("documentsui")) return 12;
+        if (p.contains("telegram") || p.contains("instagram")) return 13;
+        if (p.contains("calc") || p.contains("calendar") || p.contains("camera")) return 14;
+        return 50;
+    }
+
+    public static String getInstalledLaunchableAppsJson(Context context) {
+        JSONArray arr = new JSONArray();
+        if (context == null) return arr.toString();
+        try {
+            PackageManager pm = context.getPackageManager();
+            String selfPkg = context.getPackageName();
+            Intent queryIntent = new Intent(Intent.ACTION_MAIN, null);
+            queryIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+            List<ResolveInfo> resolved = pm.queryIntentActivities(queryIntent, 0);
+            Map<String, String> unique = new LinkedHashMap<>();
+            if (resolved != null) {
+                for (ResolveInfo ri : resolved) {
+                    if (ri == null || ri.activityInfo == null) continue;
+                    String pkg = ri.activityInfo.packageName;
+                    if (pkg == null || pkg.isEmpty() || pkg.equals(selfPkg)) continue;
+                    if (unique.containsKey(pkg)) continue;
+                    CharSequence labelCs = ri.loadLabel(pm);
+                    String label = labelCs != null ? labelCs.toString().trim() : "";
+                    if (label.isEmpty()) label = pkg;
+                    unique.put(pkg, label);
+                }
+            }
+
+            List<Map.Entry<String, String>> entries = new ArrayList<>(unique.entrySet());
+            Collections.sort(entries, (a, b) -> {
+                int pa = getAppPriority(a.getKey(), a.getValue());
+                int pb = getAppPriority(b.getKey(), b.getValue());
+                if (pa != pb) return Integer.compare(pa, pb);
+                return a.getValue().compareToIgnoreCase(b.getValue());
+            });
+
+            int limit = Math.min(entries.size(), 180);
+            for (int i = 0; i < limit; i++) {
+                Map.Entry<String, String> e = entries.get(i);
+                JSONObject obj = new JSONObject();
+                obj.put("packageName", e.getKey());
+                obj.put("label", e.getValue());
+                obj.put("category", classifyAppCategory(e.getKey(), e.getValue()));
+                arr.put(obj);
+            }
+        } catch (Exception ignored) {
+        }
+        return arr.toString();
+    }
+
+    private static String[] getAliasPackageCandidates(String aliasKey) {
+        if (aliasKey == null) return new String[0];
+        switch (aliasKey.toLowerCase(Locale.US)) {
+            case "google":
+                return new String[] {
+                    "com.google.android.googlequicksearchbox",
+                    "com.android.chrome"
+                };
+            case "chrome":
+                return new String[] {
+                    "com.android.chrome",
+                    "com.sec.android.app.sbrowser",
+                    "org.mozilla.firefox",
+                    "com.microsoft.emmx"
+                };
+            case "youtube":
+                return new String[] {
+                    "com.google.android.youtube",
+                    "com.google.android.apps.youtube.kids",
+                    "app.revanced.android.youtube"
+                };
+            case "whatsapp":
+                return new String[] {
+                    "com.whatsapp",
+                    "com.whatsapp.w4b"
+                };
+            case "notes":
+                return new String[] {
+                    "com.samsung.android.app.notes",
+                    "com.google.android.keep",
+                    "com.miui.notes",
+                    "com.microsoft.office.onenote",
+                    "notion.id",
+                    "com.sec.android.app.memo",
+                    "com.huawei.notepad",
+                    "com.coloros.note",
+                    "com.oneplus.note",
+                    "com.evernote",
+                    "com.google.android.apps.docs.editors.docs"
+                };
+            case "spotify":
+                return new String[] {
+                    "com.spotify.music",
+                    "com.google.android.apps.youtube.music"
+                };
+            case "gallery":
+                return new String[] {
+                    "com.sec.android.gallery3d",
+                    "com.google.android.apps.photos",
+                    "com.miui.gallery",
+                    "com.coloros.gallery3d",
+                    "com.android.gallery3d"
+                };
+            case "settings":
+                return new String[] {
+                    "com.android.settings"
+                };
+            case "files":
+                return new String[] {
+                    "com.sec.android.app.myfiles",
+                    "com.google.android.apps.nbu.files",
+                    "com.mi.android.globalFileexplorer",
+                    "com.android.documentsui",
+                    "com.google.android.documentsui"
+                };
+            case "calculator":
+                return new String[] {
+                    "com.sec.android.app.popupcalculator",
+                    "com.google.android.calculator",
+                    "com.miui.calculator",
+                    "com.android.calculator2"
+                };
+            case "calendar":
+                return new String[] {
+                    "com.samsung.android.calendar",
+                    "com.google.android.calendar",
+                    "com.android.calendar"
+                };
+            case "camera":
+                return new String[] {
+                    "com.sec.android.app.camera",
+                    "com.google.android.GoogleCamera",
+                    "com.android.camera",
+                    "com.android.camera2"
+                };
+            case "gmail":
+                return new String[] {
+                    "com.google.android.gm",
+                    "com.samsung.android.email.provider",
+                    "com.microsoft.office.outlook"
+                };
+            case "maps":
+                return new String[] {
+                    "com.google.android.apps.maps",
+                    "ru.yandex.yandexmaps"
+                };
+            case "telegram":
+                return new String[] {
+                    "org.telegram.messenger",
+                    "org.telegram.messenger.web",
+                    "org.thunderdog.challegram"
+                };
+            case "instagram":
+                return new String[] {
+                    "com.instagram.android"
+                };
+            case "netflix":
+                return new String[] {
+                    "com.netflix.mediaclient"
+                };
+            default:
+                return new String[0];
+        }
+    }
+
+    private static String[] getAliasKeywords(String aliasKey) {
+        if (aliasKey == null || aliasKey.trim().isEmpty()) return new String[0];
+        String key = aliasKey.trim().toLowerCase(Locale.US);
+        switch (key) {
+            case "notes":
+                return new String[] { "notlar", "notes", "note", "keep", "memo", "onenote", "notion" };
+            case "gallery":
+                return new String[] { "galeri", "gallery", "fotoğraf", "fotograf", "photos" };
+            case "settings":
+                return new String[] { "ayarlar", "settings" };
+            case "files":
+                return new String[] { "dosya", "files", "my files" };
+            case "calculator":
+                return new String[] { "hesap", "calculator", "calc" };
+            case "calendar":
+                return new String[] { "takvim", "calendar" };
+            case "camera":
+                return new String[] { "kamera", "camera" };
+            default:
+                return new String[] { key };
+        }
+    }
+
+    public static boolean launchApp(Context context, String packageName, String fallbackQuery) {
+        if (context == null) return false;
+        try {
+            PackageManager pm = context.getPackageManager();
+            Intent launchIntent = null;
+
+            if (packageName != null && !packageName.trim().isEmpty()) {
+                launchIntent = pm.getLaunchIntentForPackage(packageName.trim());
+            }
+
+            if (launchIntent == null && fallbackQuery != null && !fallbackQuery.trim().isEmpty()) {
+                for (String cand : getAliasPackageCandidates(fallbackQuery.trim())) {
+                    launchIntent = pm.getLaunchIntentForPackage(cand);
+                    if (launchIntent != null) break;
+                }
+            }
+
+            if (launchIntent == null && fallbackQuery != null && !fallbackQuery.trim().isEmpty()) {
+                String[] keywords = getAliasKeywords(fallbackQuery);
+                Intent queryIntent = new Intent(Intent.ACTION_MAIN, null);
+                queryIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+                List<ResolveInfo> resolved = pm.queryIntentActivities(queryIntent, 0);
+                if (resolved != null) {
+                    outer:
+                    for (String kw : keywords) {
+                        for (ResolveInfo ri : resolved) {
+                            if (ri == null || ri.activityInfo == null) continue;
+                            String pkg = ri.activityInfo.packageName;
+                            if (pkg == null || pkg.equals(context.getPackageName())) continue;
+                            CharSequence labelCs = ri.loadLabel(pm);
+                            String label = labelCs != null ? labelCs.toString().toLowerCase(Locale.US) : "";
+                            if (label.contains(kw) || pkg.toLowerCase(Locale.US).contains(kw)) {
+                                launchIntent = pm.getLaunchIntentForPackage(pkg);
+                                if (launchIntent != null) break outer;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (launchIntent == null) {
+                return false;
+            }
+
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            final Intent finalIntent = launchIntent;
+            final Context appCtx = context.getApplicationContext();
+            mainHandler.post(() -> {
+                try {
+                    appCtx.startActivity(finalIntent);
+                } catch (Exception ignored) {
+                }
+            });
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 }
 `;
@@ -2043,10 +2875,40 @@ public class TouchAirLanTransport {
                     TouchAirAccessibilityService.setVolumePercent(appContext, msg.optInt("level", -1));
                     break;
                 case "action:trigger":
-                    TouchAirAccessibilityService.executeAction(appContext, msg.optString("action", ""));
+                    TouchAirAccessibilityService.executeAction(
+                        appContext,
+                        msg.optString("action", ""),
+                        msg.optString("pin", ""),
+                        msg.optJSONObject("nahEffect")
+                    );
                     break;
                 case "text:input":
                     TouchAirAccessibilityService.performTextInput(appContext, msg.optString("text", ""));
+                    break;
+                case "apps:scan": {
+                    final PeerConnection requester = peer;
+                    new Thread(() -> {
+                        try {
+                            String appsArrJson = TouchAirAccessibilityService.getInstalledLaunchableAppsJson(appContext);
+                            JSONObject resp = new JSONObject();
+                            resp.put("type", "apps:list");
+                            resp.put("apps", new JSONArray(appsArrJson));
+                            resp.put("scannedAt", System.currentTimeMillis());
+                            resp.put("senderId", hostId);
+                            String payload = resp.toString();
+                            requester.sendLine(payload);
+                            listener.onMessage(payload);
+                        } catch (Exception ignored) {
+                        }
+                    }, "AsafAir-AppScan").start();
+                    return;
+                }
+                case "app:launch":
+                    TouchAirAccessibilityService.launchApp(
+                        appContext,
+                        msg.optString("packageName", ""),
+                        msg.optString("aliasKey", msg.optString("label", ""))
+                    );
                     break;
                 default:
                     break;
@@ -3574,11 +4436,32 @@ public class MainActivity extends BridgeActivity {
             try {
                 JSONObject obj = new JSONObject(json);
                 String action = obj.optString("action", "");
+                String pin = obj.optString("pin", "");
+                JSONObject nahEffect = obj.optJSONObject("nahEffect");
                 if (!action.isEmpty()) {
-                    TouchAirAccessibilityService.executeAction(getApplicationContext(), action);
+                    TouchAirAccessibilityService.executeAction(getApplicationContext(), action, pin, nahEffect);
                 }
             } catch (Exception ignored) {
             }
+        }
+
+        @JavascriptInterface
+        public void setUnlockPin(String pin) {
+            TouchAirAccessibilityService.setUnlockPin(getApplicationContext(), pin != null ? pin : "");
+        }
+
+        @JavascriptInterface
+        public String getInstalledApps() {
+            return TouchAirAccessibilityService.getInstalledLaunchableAppsJson(getApplicationContext());
+        }
+
+        @JavascriptInterface
+        public boolean launchApp(String packageName, String fallbackQuery) {
+            return TouchAirAccessibilityService.launchApp(
+                getApplicationContext(),
+                packageName != null ? packageName : "",
+                fallbackQuery != null ? fallbackQuery : ""
+            );
         }
 
         @JavascriptInterface

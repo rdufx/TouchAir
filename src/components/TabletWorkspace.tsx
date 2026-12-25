@@ -9,6 +9,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { AppLauncherPanel } from './AppLauncherPanel';
 import { HandTrackerCamera } from './HandTrackerCamera';
 import {
   getActionDefinition,
@@ -18,6 +19,7 @@ import {
   type CursorState,
   type ExecutedActionEvent,
   type InputSource,
+  type RemoteAppInfo,
 } from '../types/control';
 
 interface TabletWorkspaceProps {
@@ -26,6 +28,13 @@ interface TabletWorkspaceProps {
   recentEvents: ExecutedActionEvent[];
   incomingText: string;
   lastActionTick: ExecutedActionEvent | null;
+  scannedApps: RemoteAppInfo[];
+  scannedAt: number;
+  isScanningApps: boolean;
+  scanStatusText?: string | null;
+  lastLaunchedAppLabel?: string | null;
+  onScanApps: () => void;
+  onLaunchApp: (packageName: string, label: string, aliasKey?: string) => void;
   onUpdateTabletCameraSettings: (patch: Partial<CameraTrackingSettings>) => void;
   onTriggerAction: (action: ActionId, source: InputSource, gestureLabel: string) => void;
   onAirCursorMove: (x: number, y: number, source: InputSource) => void;
@@ -52,6 +61,13 @@ export function TabletWorkspace({
   recentEvents,
   incomingText,
   lastActionTick,
+  scannedApps,
+  scannedAt,
+  isScanningApps,
+  scanStatusText = null,
+  lastLaunchedAppLabel = null,
+  onScanApps,
+  onLaunchApp,
   onUpdateTabletCameraSettings,
   onTriggerAction,
   onAirCursorMove,
@@ -144,6 +160,18 @@ export function TabletWorkspace({
             </div>
           )}
         </div>
+
+        {/* Tablet Quick App Launcher & Scanner */}
+        <AppLauncherPanel
+          scannedApps={scannedApps}
+          scannedAt={scannedAt}
+          isScanning={isScanningApps}
+          scanStatusText={scanStatusText}
+          lastLaunchedLabel={lastLaunchedAppLabel}
+          targetLabel="Bu Tablet"
+          onScanApps={onScanApps}
+          onLaunchApp={onLaunchApp}
+        />
 
         {/* Recent Command Feed */}
         <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] p-4 sm:p-5">

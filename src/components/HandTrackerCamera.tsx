@@ -20,6 +20,8 @@ import {
   HAND_CONNECTIONS,
   isHandMakingFourFingers,
   isHandMakingRockSign,
+  isHandMakingShaka,
+  isHandMakingVictory,
   type NormalizedLandmark,
   type SecondaryHandMode,
 } from '../lib/handGestures';
@@ -77,6 +79,7 @@ const GESTURE_LABELS: Record<HandGestureId | 'pointing', string> = {
   three_fingers: 'Üç Parmak',
   four_fingers: 'Dört Parmak (2. Çift El Modu · Zoom)',
   rock_sign: 'Rock İşareti (1. Çift El Modu · Ses/Oynat)',
+  nah_sign: 'Nah İşareti (İkonik Efekt)',
   pointing: 'İşaret Parmağı (Hava İmleci)',
 };
 
@@ -315,6 +318,25 @@ export function HandTrackerCamera({
     lastVolumeSentTs: 0,
   });
 
+  // Shaka (Thumb + Pinky) Primary Gate -> Secondary Hand 3-Step Auto-Unlock Combo (Rock -> Victory -> Shaka)
+  const shakaUnlockRef = useRef<{
+    active: boolean;
+    confirmFrames: number;
+    releaseFrames: number;
+    step: 0 | 1 | 2 | 3; // 0=waiting Rock, 1=waiting Victory, 2=waiting Shaka, 3=triggered
+    candidatePose: 'rock' | 'victory' | 'shaka' | null;
+    candidateFrames: number;
+    lastUnlockTs: number;
+  }>({
+    active: false,
+    confirmFrames: 0,
+    releaseFrames: 0,
+    step: 0,
+    candidatePose: null,
+    candidateFrames: 0,
+    lastUnlockTs: 0,
+  });
+
   // Double-Rock (BOTH hands making Rock Sign simultaneously) Passive/Standby toggle:
   // 1st Double-Rock pauses all camera tracking; while paused ONLY a 2nd Double-Rock wakes it back up.
   const doubleRockRef = useRef<{
@@ -349,6 +371,8 @@ export function HandTrackerCamera({
     secondaryVolume: number | null;
     cameraPaused: boolean;
     doubleRockHolding: boolean;
+    shakaUnlockActive: boolean;
+    shakaUnlockStep: 0 | 1 | 2 | 3;
   }>({
     handDetected: false,
     activeGesture: null,
@@ -362,6 +386,8 @@ export function HandTrackerCamera({
     secondaryVolume: null,
     cameraPaused: false,
     doubleRockHolding: false,
+    shakaUnlockActive: false,
+    shakaUnlockStep: 0,
   });
 
   const settingsRef = useRef(settings);
@@ -390,6 +416,8 @@ export function HandTrackerCamera({
   const [secondaryVolume, setSecondaryVolume] = useState<number | null>(null);
   const [cameraPaused, setCameraPaused] = useState(false);
   const [doubleRockHolding, setDoubleRockHolding] = useState(false);
+  const [shakaUnlockActive, setShakaUnlockActive] = useState(false);
+  const [shakaUnlockStep, setShakaUnlockStep] = useState<0 | 1 | 2 | 3>(0);
   const [lastTriggeredText, setLastTriggeredText] = useState<string | null>(null);
   const [handDetected, setHandDetected] = useState(false);
 
@@ -406,7 +434,9 @@ export function HandTrackerCamera({
       isFourFingerZoom = false,
       ffZoomDir: 'in' | 'out' | 'ready' | null = null,
       isCameraPaused = false,
-      isDoubleRockHolding = false
+      isDoubleRockHolding = false,
+      isShakaUnlock = false,
+      unlockStep: 0 | 1 | 2 | 3 = 0
     ) => {
       const bucket = Math.round(progress * 20) / 20;
       const volBucket = secVol === null ? null : Math.round(secVol);
@@ -460,6 +490,14 @@ export function HandTrackerCamera({
         prev.doubleRockHolding = isDoubleRockHolding;
         setDoubleRockHolding(isDoubleRockHolding);
       }
+      if (prev.shakaUnlockActive !== isShakaUnlock) {
+        prev.shakaUnlockActive = isShakaUnlock;
+        setShakaUnlockActive(isShakaUnlock);
+      }
+      if (prev.shakaUnlockStep !== unlockStep) {
+        prev.shakaUnlockStep = unlockStep;
+        setShakaUnlockStep(unlockStep);
+      }
     },
     []
   );
@@ -504,6 +542,16 @@ export function HandTrackerCamera({
     th.lastSentVolume = -1;
   }, []);
 
+  const resetShakaUnlockState = useCallback(() => {
+    const su = shakaUnlockRef.current;
+    su.active = false;
+    su.confirmFrames = 0;
+    su.releaseFrames = 0;
+    su.step = 0;
+    su.candidatePose = null;
+    su.candidateFrames = 0;
+  }, []);
+
   const resetDoubleRockState = useCallback(() => {
     const dr = doubleRockRef.current;
     dr.paused = false;
@@ -519,6 +567,7 @@ export function HandTrackerCamera({
     releaseActiveDrawIfNeeded(false);
     resetFourFingerZoomState();
     resetTwoHandState();
+    resetShakaUnlockState();
     resetDoubleRockState();
     setAndroidCameraActive(false);
     const win = window as unknown as { __asafAirBgTick?: () => void };
@@ -553,8 +602,15 @@ export function HandTrackerCamera({
     drawStateRef.current.lostHandSinceTs = 0;
     smoothedCursorRef.current = null;
     primaryWristRef.current = null;
-    syncUiIfChanged(false, null, 0, false, false, false, 'none', null, false, null, false, false);
-  }, [releaseActiveDrawIfNeeded, resetDoubleRockState, resetFourFingerZoomState, resetTwoHandState, syncUiIfChanged]);
+    syncUiIfChanged(false, null, 0, false, false, false, 'none', null, false, null, false, false, false, 0);
+  }, [
+    releaseActiveDrawIfNeeded,
+    resetDoubleRockState,
+    resetFourFingerZoomState,
+    resetShakaUnlockState,
+    resetTwoHandState,
+    syncUiIfChanged,
+  ]);
 
   const perfMode: CameraPerformanceMode = settings.performanceMode ?? 'fast';
   const preset = PERFORMANCE_PRESETS[perfMode] ?? PERFORMANCE_PRESETS.fast;
@@ -695,7 +751,8 @@ export function HandTrackerCamera({
           rockIsTwoHandGate: boolean,
           wasTwoHandActive: boolean,
           fourFingersIsZoomGate: boolean,
-          wasFourFingerZoomActive: boolean
+          wasFourFingerZoomActive: boolean,
+          wasShakaUnlockActive: boolean
         ): { primary: NormalizedLandmark[]; secondary: NormalizedLandmark[] | null } => {
           if (hands.length === 1) {
             primaryWristRef.current = { x: hands[0][0].x, y: hands[0][0].y };
@@ -704,6 +761,44 @@ export function HandTrackerCamera({
 
           const h0 = hands[0];
           const h1 = hands[1];
+
+          // Rule A0 (HIGHEST PRIORITY): Shaka Auto-Unlock Gate.
+          // Checked BEFORE Rock so when Primary holds Shaka and Secondary forms Rock in Step 1,
+          // Secondary NEVER steals Primary role! If BOTH hands form Shaka during Step 3, fall through
+          // to Rule B (wrist continuity) so Primary stays locked to Hand A.
+          const s0 = isHandMakingShaka(h0, wasShakaUnlockActive);
+          const s1 = isHandMakingShaka(h1, wasShakaUnlockActive);
+          if (wasShakaUnlockActive) {
+            if (s0 && !s1) {
+              primaryWristRef.current = { x: h0[0].x, y: h0[0].y };
+              return { primary: h0, secondary: h1 };
+            }
+            if (s1 && !s0) {
+              primaryWristRef.current = { x: h1[0].x, y: h1[0].y };
+              return { primary: h1, secondary: h0 };
+            }
+            // Both hands making Shaka (Step 3) or momentary drop -> stay locked via wrist continuity!
+            const prevWrist = primaryWristRef.current;
+            if (prevWrist) {
+              const d0 = Math.hypot(h0[0].x - prevWrist.x, h0[0].y - prevWrist.y);
+              const d1 = Math.hypot(h1[0].x - prevWrist.x, h1[0].y - prevWrist.y);
+              if (d1 < d0) {
+                primaryWristRef.current = { x: h1[0].x, y: h1[0].y };
+                return { primary: h1, secondary: h0 };
+              }
+            }
+            primaryWristRef.current = { x: h0[0].x, y: h0[0].y };
+            return { primary: h0, secondary: h1 };
+          } else if (!wasTwoHandActive && !wasFourFingerZoomActive) {
+            if (s0 && !s1) {
+              primaryWristRef.current = { x: h0[0].x, y: h0[0].y };
+              return { primary: h0, secondary: h1 };
+            }
+            if (s1 && !s0) {
+              primaryWristRef.current = { x: h1[0].x, y: h1[0].y };
+              return { primary: h1, secondary: h0 };
+            }
+          }
 
           // Rule A1: If Rock-sign gate is enabled and exactly ONE hand is making the Rock sign,
           // that hand is unambiguously the Primary Gate Hand and the other is the Secondary Command Hand!
@@ -758,6 +853,7 @@ export function HandTrackerCamera({
           const cfg = settingsRef.current;
           const th = twoHandRef.current;
           const ffz = fourFingerZoomRef.current;
+          const su = shakaUnlockRef.current;
           const dr = doubleRockRef.current;
           const pc = pinchClickRef.current;
           const ds = drawStateRef.current;
@@ -797,6 +893,7 @@ export function HandTrackerCamera({
             releaseActiveDrawIfNeeded(false);
             resetTwoHandState();
             resetFourFingerZoomState();
+            resetShakaUnlockState();
             pc.engaged = false;
             pc.triggered = false;
             pc.confirmFrames = 0;
@@ -912,7 +1009,8 @@ export function HandTrackerCamera({
               rockIsTwoHandGate,
               th.active,
               fourFingersIsZoomGate,
-              ffz.active
+              ffz.active,
+              su.active
             );
 
             ds.lostHandSinceTs = 0;
@@ -922,10 +1020,10 @@ export function HandTrackerCamera({
             const victoryAction = mappingsRef.current.victory;
             const twoFingerIsDrawMode = victoryAction === 'draw_mode' || victoryAction === 'drag_lock';
 
-            const classified = classifyHandLandmarks(lm, pc.engaged, ds.active, th.active, ffz.active);
+            const classified = classifyHandLandmarks(lm, pc.engaged, ds.active, th.active, ffz.active, su.active);
 
             // Evaluate Primary Hand Gate 1: Rock Sign (Two-Hand Volume & Play/Pause)
-            if (rockIsTwoHandGate) {
+            if (rockIsTwoHandGate && !su.active) {
               if (classified.isRockSign) {
                 th.releaseFrames = 0;
                 if (!th.active) {
@@ -933,6 +1031,7 @@ export function HandTrackerCamera({
                   if (th.confirmFrames >= 2) {
                     th.active = true;
                     resetFourFingerZoomState();
+                    resetShakaUnlockState();
                     releaseActiveDrawIfNeeded(false);
                     pc.engaged = false;
                     pc.triggered = false;
@@ -954,7 +1053,7 @@ export function HandTrackerCamera({
             }
 
             // Evaluate Primary Hand Gate 2: Four Fingers (Two-Hand 2nd-Hand Thumb-Index Zoom)
-            if (fourFingersIsZoomGate && !th.active) {
+            if (fourFingersIsZoomGate && !th.active && !su.active) {
               if (classified.isFourFingers) {
                 ffz.releaseFrames = 0;
                 if (!ffz.active) {
@@ -964,6 +1063,7 @@ export function HandTrackerCamera({
                     ffz.smoothedRatio = null;
                     ffz.anchorRatio = 0;
                     ffz.lastDir = null;
+                    resetShakaUnlockState();
                     releaseActiveDrawIfNeeded(false);
                     pc.engaged = false;
                     pc.triggered = false;
@@ -984,15 +1084,58 @@ export function HandTrackerCamera({
               resetFourFingerZoomState();
             }
 
+            // Evaluate Primary Hand Gate 3: Shaka (Thumb + Pinky) -> Auto-Unlock Combo (2nd Hand: Rock -> Victory -> Shaka)
+            if (!th.active && !ffz.active) {
+              if (classified.isShaka) {
+                su.releaseFrames = 0;
+                if (!su.active) {
+                  su.confirmFrames += 1;
+                  if (su.confirmFrames >= 2) {
+                    su.active = true;
+                    su.step = 0;
+                    su.candidatePose = null;
+                    su.candidateFrames = 0;
+                    releaseActiveDrawIfNeeded(false);
+                    pc.engaged = false;
+                    pc.triggered = false;
+                    pc.confirmFrames = 0;
+                    pc.releaseFrames = 0;
+                    holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
+                  }
+                }
+              } else if (su.active) {
+                su.releaseFrames += 1;
+                if (su.releaseFrames >= 6) {
+                  resetShakaUnlockState();
+                }
+              } else {
+                su.confirmFrames = 0;
+              }
+            } else if (su.active) {
+              resetShakaUnlockState();
+            }
+
             // Classify Secondary Hand when either Rock Mode or 4-Finger Zoom Mode is active
-            const anyTwoHandGateActive = th.active || ffz.active;
+            const anyTwoHandGateActive = th.active || ffz.active || su.active;
             const secClassified =
-              anyTwoHandGateActive && secondaryLm
+              (th.active || ffz.active) && secondaryLm
                 ? classifySecondaryHandLandmarks(
                     secondaryLm,
                     ffz.active || th.secondaryMode === 'volume_caliper'
                   )
                 : null;
+
+            // Classify Secondary Hand pose for Shaka Auto-Unlock sequence
+            let shakaSecPose: 'rock' | 'victory' | 'shaka' | null = null;
+            if (su.active && secondaryLm) {
+              if (isHandMakingRockSign(secondaryLm, su.candidatePose === 'rock')) {
+                shakaSecPose = 'rock';
+              } else if (isHandMakingVictory(secondaryLm, su.candidatePose === 'victory')) {
+                shakaSecPose = 'victory';
+              } else if (isHandMakingShaka(secondaryLm, su.candidatePose === 'shaka')) {
+                shakaSecPose = 'shaka';
+              }
+            }
 
             // Batched skeleton rendering (skipped while in background to save battery)
             if (shouldDrawSkeleton && canvas && ctx) {
@@ -1009,11 +1152,15 @@ export function HandTrackerCamera({
                 ? 'rgba(168, 85, 247, 0.95)' // violet when Rock gate active
                 : ffz.active
                   ? 'rgba(6, 182, 212, 0.95)' // cyan when 4-Finger Zoom gate active
-                  : ds.active
-                    ? 'rgba(16, 185, 129, 0.95)' // emerald when Victory dragging/drawing
-                    : pc.engaged
-                      ? 'rgba(245, 158, 11, 0.92)' // amber when pinching click
-                      : 'rgba(59, 130, 246, 0.85)'; // blue default
+                  : su.active
+                    ? 'rgba(245, 158, 11, 0.95)' // amber/gold when Shaka Unlock gate active
+                    : classified.isNahSign
+                      ? 'rgba(244, 63, 94, 0.96)' // crimson when Nah sign is held
+                      : ds.active
+                        ? 'rgba(16, 185, 129, 0.95)' // emerald when Victory dragging/drawing
+                        : pc.engaged
+                          ? 'rgba(245, 158, 11, 0.92)' // amber when pinching click
+                          : 'rgba(59, 130, 246, 0.85)'; // blue default
               drawHandSkeleton(
                 ctx,
                 lm,
@@ -1049,8 +1196,26 @@ export function HandTrackerCamera({
                 }
               }
 
+              // Secondary hand skeleton for Shaka Unlock sequence
+              if (su.active && secondaryLm) {
+                const secMatched =
+                  (su.step === 0 && shakaSecPose === 'rock') ||
+                  (su.step === 1 && shakaSecPose === 'victory') ||
+                  (su.step === 2 && shakaSecPose === 'shaka') ||
+                  su.step === 3;
+                drawHandSkeleton(
+                  ctx,
+                  secondaryLm,
+                  w,
+                  h,
+                  secMatched ? 'rgba(16, 185, 129, 0.95)' : 'rgba(245, 158, 11, 0.85)',
+                  2.6,
+                  secMatched ? '#34D399' : '#FBBF24'
+                );
+              }
+
               // Secondary hand skeleton + live Thumb-Index caliper bar for Volume (Rock) or Zoom (4 Fingers)
-              if (anyTwoHandGateActive && secondaryLm && secClassified) {
+              if ((th.active || ffz.active) && secondaryLm && secClassified) {
                 const showCaliper = ffz.active || secClassified.mode === 'volume_caliper';
                 const secStroke = ffz.active
                   ? 'rgba(34, 211, 238, 0.95)'
@@ -1082,6 +1247,79 @@ export function HandTrackerCamera({
               }
 
               ctx.restore();
+            }
+
+            // =========================================================================
+            // TWO-HAND MODE 3: SHAKA AUTO-UNLOCK COMBO (Primary Hand 🤙 Baş+Serçe)
+            // Secondary Hand sequential combo: Step 1 Rock -> Step 2 Victory -> Step 3 Shaka
+            // =========================================================================
+            if (su.active) {
+              if (secondaryLm && shakaSecPose) {
+                if (su.candidatePose === shakaSecPose) {
+                  su.candidateFrames += 1;
+                } else {
+                  su.candidatePose = shakaSecPose;
+                  su.candidateFrames = 1;
+                }
+
+                if (su.candidateFrames >= 3) {
+                  if (su.step === 0 && shakaSecPose === 'rock') {
+                    su.step = 1;
+                    try {
+                      navigator.vibrate?.(25);
+                    } catch {
+                      // ignore
+                    }
+                  } else if (su.step === 1 && shakaSecPose === 'victory') {
+                    su.step = 2;
+                    try {
+                      navigator.vibrate?.(25);
+                    } catch {
+                      // ignore
+                    }
+                  } else if (
+                    su.step === 2 &&
+                    shakaSecPose === 'shaka' &&
+                    now - su.lastUnlockTs >= 2500
+                  ) {
+                    su.step = 3;
+                    su.lastUnlockTs = now;
+                    try {
+                      navigator.vibrate?.([40, 40, 70]);
+                    } catch {
+                      // ignore
+                    }
+                    setLastTriggeredText('Kilit Açma Dizisi → Tablet Şifresi Giriliyor');
+                    onTriggerRef.current(
+                      'unlock_tablet',
+                      source,
+                      'Kilit Açma Dizisi (Baş+Serçe → Rock · Zafer · Baş+Serçe)'
+                    );
+                  }
+                }
+              } else {
+                su.candidatePose = null;
+                su.candidateFrames = 0;
+              }
+
+              const stepPct = su.step === 0 ? 0.12 : su.step === 1 ? 0.38 : su.step === 2 ? 0.72 : 1;
+              syncUiIfChanged(
+                true,
+                null,
+                stepPct,
+                false,
+                false,
+                Boolean(secondaryLm),
+                'none',
+                null,
+                false,
+                null,
+                false,
+                false,
+                true,
+                su.step
+              );
+              return;
             }
 
             // =========================================================================
@@ -1376,6 +1614,15 @@ export function HandTrackerCamera({
               ffz.confirmFrames = 0;
             }
 
+            if (su.active) {
+              su.releaseFrames += 1;
+              if (su.releaseFrames >= 6) {
+                resetShakaUnlockState();
+              }
+            } else {
+              su.confirmFrames = 0;
+            }
+
             if (ds.active) {
               if (ds.lostHandSinceTs === 0) {
                 ds.lostHandSinceTs = now;
@@ -1527,6 +1774,7 @@ export function HandTrackerCamera({
     releaseActiveDrawIfNeeded,
     resetDoubleRockState,
     resetFourFingerZoomState,
+    resetShakaUnlockState,
     resetTwoHandState,
     stopCamera,
     syncUiIfChanged,
@@ -1549,12 +1797,13 @@ export function HandTrackerCamera({
       releaseActiveDrawIfNeeded(false);
       resetTwoHandState();
       resetFourFingerZoomState();
+      resetShakaUnlockState();
       holdStateRef.current = { gesture: null, startTs: 0, triggered: false };
       setLastTriggeredText('Kamera Pasif (Uyku Modu)');
     } else {
       setLastTriggeredText('Kamera Aktif');
     }
-    syncUiIfChanged(false, null, 0, false, false, false, 'none', null, false, null, nextPaused, false);
+    syncUiIfChanged(false, null, 0, false, false, false, 'none', null, false, null, nextPaused, false, false, 0);
   };
 
   const handleCyclePerformance = () => {
@@ -1697,17 +1946,21 @@ export function HandTrackerCamera({
                       : 'Çift El Rock — Pasife Alınıyor...'
                     : cameraPaused
                       ? 'Pasif Mod (Sadece Çift El Rock)'
-                      : twoHandActive
+                      : shakaUnlockActive
                         ? secondaryDetected
-                          ? '1. Çift El Modu · Rock (2 El Aktif)'
-                          : '1. Çift El Modu · Rock (2. El Bekleniyor)'
-                        : fourFingerZoomActive
+                          ? `Kilit Açma Modu · Adım ${Math.min(3, shakaUnlockStep + 1)}/3`
+                          : 'Kilit Açma Modu · Baş+Serçe (2. El Bekleniyor)'
+                        : twoHandActive
                           ? secondaryDetected
-                            ? '2. Çift El Modu · Zoom (2 El Aktif)'
-                            : '2. Çift El Modu · Zoom (2. El Bekleniyor)'
-                          : handDetected
-                            ? 'Ana El Algılandı'
-                            : 'El Bekleniyor'}
+                            ? '1. Çift El Modu · Rock (2 El Aktif)'
+                            : '1. Çift El Modu · Rock (2. El Bekleniyor)'
+                          : fourFingerZoomActive
+                            ? secondaryDetected
+                              ? '2. Çift El Modu · Zoom (2 El Aktif)'
+                              : '2. Çift El Modu · Zoom (2. El Bekleniyor)'
+                            : handDetected
+                              ? 'Ana El Algılandı'
+                              : 'El Bekleniyor'}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>{settings.facingMode === 'user' ? 'Ön Kamera' : 'Arka Kamera'}</span>
@@ -1721,27 +1974,35 @@ export function HandTrackerCamera({
                     : 'Kamera Pasife Alınıyor (Çift El Rock)'
                   : cameraPaused
                     ? 'Kamera Pasif — 2. Çift El Rock Bekleniyor'
-                    : twoHandActive
-                      ? secondaryDetected
-                        ? secondaryMode === 'volume_caliper' && secondaryVolume !== null
-                          ? `2. El Ses Seviyesi: %${secondaryVolume}`
-                          : SECONDARY_MODE_LABELS[secondaryMode]
-                        : 'Rock İşareti Tutuluyor — 2. Eli Gösterin'
-                      : fourFingerZoomActive
+                    : shakaUnlockActive
+                      ? shakaUnlockStep === 3
+                        ? 'Kilit Açma Tetiklendi — Tablet Şifresi Giriliyor'
+                        : shakaUnlockStep === 2
+                          ? 'Adım 3/3: 2. Elde Başparmak + Serçe Yapın'
+                          : shakaUnlockStep === 1
+                            ? 'Adım 2/3: 2. Elde Zafer İşareti Yapın'
+                            : 'Adım 1/3: 2. Elde Rock İşareti Yapın'
+                      : twoHandActive
                         ? secondaryDetected
-                          ? fourFingerZoomDir === 'in'
-                            ? `2. El Zoom — Yakınlaştırılıyor (+) · ${zoomSensitivity.toFixed(1)}×`
-                            : fourFingerZoomDir === 'out'
-                              ? `2. El Zoom — Uzaklaştırılıyor (-) · ${zoomSensitivity.toFixed(1)}×`
-                              : `2. El Zoom — Baş & İşaret Mesafesi · ${zoomSensitivity.toFixed(1)}×`
-                          : '4 Parmak Tutuluyor — 2. Eli Gösterin'
-                        : twoFingerDrawing
-                          ? 'Zafer İşareti — Taşı / Çiz / Kaydır'
-                          : activeGesture === 'pinch_click'
-                            ? 'Kıstırma — Sol Tık'
-                            : activeGesture
-                              ? GESTURE_LABELS[activeGesture]
-                              : 'Kameraya el işareti gösterin'}
+                          ? secondaryMode === 'volume_caliper' && secondaryVolume !== null
+                            ? `2. El Ses Seviyesi: %${secondaryVolume}`
+                            : SECONDARY_MODE_LABELS[secondaryMode]
+                          : 'Rock İşareti Tutuluyor — 2. Eli Gösterin'
+                        : fourFingerZoomActive
+                          ? secondaryDetected
+                            ? fourFingerZoomDir === 'in'
+                              ? `2. El Zoom — Yakınlaştırılıyor (+) · ${zoomSensitivity.toFixed(1)}×`
+                              : fourFingerZoomDir === 'out'
+                                ? `2. El Zoom — Uzaklaştırılıyor (-) · ${zoomSensitivity.toFixed(1)}×`
+                                : `2. El Zoom — Baş & İşaret Mesafesi · ${zoomSensitivity.toFixed(1)}×`
+                            : '4 Parmak Tutuluyor — 2. Eli Gösterin'
+                          : twoFingerDrawing
+                            ? 'Zafer İşareti — Taşı / Çiz / Kaydır'
+                            : activeGesture === 'pinch_click'
+                              ? 'Kıstırma — Sol Tık'
+                              : activeGesture
+                                ? GESTURE_LABELS[activeGesture]
+                                : 'Kameraya el işareti gösterin'}
               </div>
               {doubleRockHolding ? (
                 <div className={`text-xs truncate ${cameraPaused ? 'text-emerald-300' : 'text-rose-300'}`}>
@@ -1752,6 +2013,12 @@ export function HandTrackerCamera({
               ) : cameraPaused ? (
                 <div className="text-xs text-rose-300 truncate">
                   Sadece çift el Rock algılanır · İmleç, tık, çizim ve diğer komutlar kapalı
+                </div>
+              ) : shakaUnlockActive ? (
+                <div className={`text-xs truncate ${shakaUnlockStep === 3 ? 'text-emerald-300' : 'text-amber-300'}`}>
+                  {shakaUnlockStep === 3
+                    ? 'Şifre girişi başlatıldı · Ana eli bırakabilirsiniz'
+                    : 'Ana el Baş+Serçe sabitken 2. el sırayla: 1) Rock → 2) Zafer → 3) Baş+Serçe'}
                 </div>
               ) : twoHandActive ? (
                 <div className="text-xs text-purple-300 truncate">
@@ -1793,15 +2060,19 @@ export function HandTrackerCamera({
                         ? cameraPaused
                           ? '#10B981'
                           : '#F43F5E'
-                        : twoHandActive
-                          ? secondaryMode === 'volume_caliper'
-                            ? '#06B6D4'
-                            : '#A855F7'
-                          : fourFingerZoomActive
-                            ? '#06B6D4'
-                            : twoFingerDrawing
-                              ? '#10B981'
-                              : '#3B82F6'
+                        : shakaUnlockActive
+                          ? shakaUnlockStep === 3
+                            ? '#10B981'
+                            : '#F59E0B'
+                          : twoHandActive
+                            ? secondaryMode === 'volume_caliper'
+                              ? '#06B6D4'
+                              : '#A855F7'
+                            : fourFingerZoomActive
+                              ? '#06B6D4'
+                              : twoFingerDrawing
+                                ? '#10B981'
+                                : '#3B82F6'
                     }
                     strokeWidth="4"
                     strokeDasharray={113.1}
@@ -1814,19 +2085,23 @@ export function HandTrackerCamera({
                     ? cameraPaused
                       ? 'AÇ'
                       : 'PASİF'
-                    : twoHandActive
-                      ? secondaryMode === 'volume_caliper' && secondaryVolume !== null
-                        ? `%${secondaryVolume}`
-                        : '2 EL'
-                      : fourFingerZoomActive
-                        ? fourFingerZoomDir === 'in'
-                          ? 'Z+'
-                          : fourFingerZoomDir === 'out'
-                            ? 'Z-'
-                            : 'ZOOM'
-                        : twoFingerDrawing
-                          ? 'TAŞI'
-                          : `${Math.round(holdProgress * 100)}%`}
+                    : shakaUnlockActive
+                      ? shakaUnlockStep === 3
+                        ? 'AÇIK'
+                        : `${shakaUnlockStep}/3`
+                      : twoHandActive
+                        ? secondaryMode === 'volume_caliper' && secondaryVolume !== null
+                          ? `%${secondaryVolume}`
+                          : '2 EL'
+                        : fourFingerZoomActive
+                          ? fourFingerZoomDir === 'in'
+                            ? 'Z+'
+                            : fourFingerZoomDir === 'out'
+                              ? 'Z-'
+                              : 'ZOOM'
+                          : twoFingerDrawing
+                            ? 'TAŞI'
+                            : `${Math.round(holdProgress * 100)}%`}
                 </span>
               </div>
             )}
@@ -1944,6 +2219,11 @@ export function HandTrackerCamera({
           </span>
           <span>Kamerayı Pasife Al / Aç</span>
           <span>·</span>
+          <span className="font-semibold text-amber-600 dark:text-amber-400">
+            Kilit Açma (Ana El: Baş+Serçe):
+          </span>
+          <span>2. El sırayla Rock → Zafer → Baş+Serçe</span>
+          <span>·</span>
           <span className="font-semibold text-cyan-700 dark:text-cyan-400">
             2. Çift El Modu (Ana El: 4 Parmak):
           </span>
@@ -1965,7 +2245,7 @@ export function HandTrackerCamera({
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-          {HAND_GESTURES.slice(0, compact ? 6 : 9).map((g) => {
+          {HAND_GESTURES.slice(0, compact ? 7 : 10).map((g) => {
             const actionId = mappings[g.id as HandGestureId];
             const actionDef = getActionDefinition(actionId);
             const isDisabled =

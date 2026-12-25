@@ -38,6 +38,8 @@ export interface HandDetectionResult {
   isTwoFingerDraw: boolean;
   isRockSign: boolean;
   isFourFingers: boolean;
+  isShaka: boolean;
+  isNahSign: boolean;
   pinchRatio: number;
   indexTip: { x: number; y: number };
   pinchPoint: { x: number; y: number };
@@ -149,12 +151,117 @@ export function isHandMakingFourFingers(landmarks: NormalizedLandmark[], wasFour
   return indexUp && middleUp && ringUp && pinkyUp && !thumbWideOpen;
 }
 
+/**
+ * Checks whether a hand is making the Shaka sign (Thumb + Pinky open, Index + Middle + Ring curled)
+ * with generous hold hysteresis so the Tablet Auto-Unlock gate stays rock-solid.
+ */
+export function isHandMakingShaka(landmarks: NormalizedLandmark[], wasShaka = false): boolean {
+  const thumbUp = isThumbExtended(landmarks, wasShaka ? 0.44 : 0.54);
+  const pinkyUp = wasShaka
+    ? isFingerExtended(landmarks, 17, 18, 20, 0.94, 1.03)
+    : isFingerExtended(landmarks, 17, 18, 20, 1.03, 1.13);
+  const indexUp = wasShaka
+    ? isFingerExtended(landmarks, 5, 6, 8, 1.17, 1.3)
+    : isFingerExtended(landmarks, 5, 6, 8, 1.07, 1.18);
+  const middleUp = wasShaka
+    ? isFingerExtended(landmarks, 9, 10, 12, 1.17, 1.3)
+    : isFingerExtended(landmarks, 9, 10, 12, 1.07, 1.18);
+  const ringUp = wasShaka
+    ? isFingerExtended(landmarks, 13, 14, 16, 1.17, 1.3)
+    : isFingerExtended(landmarks, 13, 14, 16, 1.07, 1.18);
+
+  return thumbUp && pinkyUp && !indexUp && !middleUp && !ringUp;
+}
+
+/**
+ * Checks whether a hand is making a clean Victory sign (Index + Middle open, Ring + Pinky curled).
+ */
+export function isHandMakingVictory(landmarks: NormalizedLandmark[], wasVictory = false): boolean {
+  const indexUp = wasVictory
+    ? isFingerExtended(landmarks, 5, 6, 8, 0.96, 1.04)
+    : isFingerExtended(landmarks, 5, 6, 8, 1.05, 1.16);
+  const middleUp = wasVictory
+    ? isFingerExtended(landmarks, 9, 10, 12, 0.96, 1.04)
+    : isFingerExtended(landmarks, 9, 10, 12, 1.05, 1.16);
+  const ringUp = wasVictory
+    ? isFingerExtended(landmarks, 13, 14, 16, 1.17, 1.3)
+    : isFingerExtended(landmarks, 13, 14, 16, 1.07, 1.18);
+  const pinkyUp = wasVictory
+    ? isFingerExtended(landmarks, 17, 18, 20, 1.17, 1.3)
+    : isFingerExtended(landmarks, 17, 18, 20, 1.07, 1.18);
+
+  return indexUp && middleUp && !ringUp && !pinkyUp;
+}
+
+/**
+ * Checks whether a hand is making the iconic "Nah" (fig) gesture:
+ * - All 4 fingers (Index, Middle, Ring, Pinky) curled tightly into a fist
+ * - Thumb tip (4) wedged directly between Index PIP (6) and Middle PIP (10), peeking out
+ *   of the index-middle knuckle gap (distinct from a normal closed fist where the thumb rests
+ *   outside the index finger or wraps down across the lower curled fingertips).
+ */
+export function isHandMakingNahSign(landmarks: NormalizedLandmark[]): boolean {
+  const indexUp = isFingerExtended(landmarks, 5, 6, 8, 1.06, 1.16);
+  const middleUp = isFingerExtended(landmarks, 9, 10, 12, 1.06, 1.16);
+  const ringUp = isFingerExtended(landmarks, 13, 14, 16, 1.06, 1.16);
+  const pinkyUp = isFingerExtended(landmarks, 17, 18, 20, 1.06, 1.16);
+  if (indexUp || middleUp || ringUp || pinkyUp) return false;
+
+  const wrist = landmarks[0];
+  const thumbTip = landmarks[4];
+  const indexMcp = landmarks[5];
+  const indexPip = landmarks[6];
+  const middleMcp = landmarks[9];
+  const middlePip = landmarks[10];
+  const middleTip = landmarks[12];
+  const ringTip = landmarks[16];
+  const pinkyMcp = landmarks[17];
+
+  const palmWidth = Math.max(dist2D(indexMcp, pinkyMcp), 0.04);
+  const palmScale = Math.max(dist2D(wrist, middleMcp), palmWidth, 0.05);
+
+  // Thumb must be tucked in (not sticking out sideways like thumbs-up/down)
+  if (dist2D(thumbTip, indexMcp) > palmWidth * 0.82) return false;
+
+  // Midpoint of the index-middle PIP wedge
+  const gapX = (indexPip.x + middlePip.x) * 0.5;
+  const gapY = (indexPip.y + middlePip.y) * 0.5;
+  const distToGap = Math.hypot(thumbTip.x - gapX, thumbTip.y - gapY) / palmScale;
+  if (distToGap > 0.36) return false;
+
+  // Thumb tip must be close to BOTH index PIP and middle PIP
+  const distIndexPip = dist2D(thumbTip, indexPip) / palmScale;
+  const distMiddlePip = dist2D(thumbTip, middlePip) / palmScale;
+  if (distIndexPip > 0.46 || distMiddlePip > 0.46) return false;
+
+  // Lateral projection along knuckle axis (indexMcp -> pinkyMcp) must sit in the index-middle slot [0.12 .. 0.64]
+  const ax = pinkyMcp.x - indexMcp.x;
+  const ay = pinkyMcp.y - indexMcp.y;
+  const aLenSq = Math.max(ax * ax + ay * ay, 1e-5);
+  const tKnuckle = ((thumbTip.x - indexMcp.x) * ax + (thumbTip.y - indexMcp.y) * ay) / aLenSq;
+  if (tKnuckle < 0.12 || tKnuckle > 0.64) return false;
+
+  // Projection specifically along indexPip -> middlePip
+  const vx = middlePip.x - indexPip.x;
+  const vy = middlePip.y - indexPip.y;
+  const vLenSq = Math.max(vx * vx + vy * vy, 1e-5);
+  const tPip = ((thumbTip.x - indexPip.x) * vx + (thumbTip.y - indexPip.y) * vy) / vLenSq;
+  if (tPip < 0.04 || tPip > 1.08) return false;
+
+  // Distinguish from normal fist where thumb wraps low over the curled middle/ring fingertips
+  const distToLowerTips = Math.min(dist2D(thumbTip, middleTip), dist2D(thumbTip, ringTip)) / palmScale;
+  if (distToGap > distToLowerTips + 0.08) return false;
+
+  return true;
+}
+
 export function classifyHandLandmarks(
   landmarks: NormalizedLandmark[],
   wasPinching = false,
   wasTwoFingerDraw = false,
   wasRockSign = false,
-  wasFourFingers = false
+  wasFourFingers = false,
+  wasShaka = false
 ): HandDetectionResult {
   const wrist = landmarks[0];
   const thumbTip = landmarks[4];
@@ -199,19 +306,21 @@ export function classifyHandLandmarks(
   };
 
   const isRockSign = isHandMakingRockSign(landmarks, wasRockSign);
-  const isFourFingers = !isRockSign && isHandMakingFourFingers(landmarks, wasFourFingers);
+  const isShaka = !isRockSign && isHandMakingShaka(landmarks, wasShaka);
+  const isFourFingers = !isRockSign && !isShaka && isHandMakingFourFingers(landmarks, wasFourFingers);
+  const isNahSign = !isRockSign && !isShaka && !isFourFingers && isHandMakingNahSign(landmarks);
   const isClosedFistPose = !indexOpen && !middleOpen && !ringOpen && !pinkyOpen && !thumbOpen;
   const twoFingerPoseActive = indexOpenRelaxed && middleOpenRelaxed && !ringOpenStrict && !pinkyOpenStrict;
 
-  // Never let thumb crossing trigger pinch while Rock Sign, Four Fingers, or Victory draw/drag is active
+  // Never let thumb crossing trigger pinch while Rock Sign, Shaka, Four Fingers, Nah, or Victory draw/drag is active
   const isPinching =
-    isRockSign || isFourFingers || (wasTwoFingerDraw && twoFingerPoseActive)
+    isRockSign || isShaka || isFourFingers || isNahSign || (wasTwoFingerDraw && twoFingerPoseActive)
       ? false
       : wasPinching
         ? pinchDist < 0.48 && !(thumbOpen && indexOpen && middleOpen && ringOpen && pinkyOpen && pinchDist > 0.4)
         : pinchDist < 0.36 && !isClosedFistPose;
 
-  const isTwoFingerDraw = !isRockSign && !isFourFingers && !isPinching && twoFingerPoseActive;
+  const isTwoFingerDraw = !isRockSign && !isShaka && !isFourFingers && !isNahSign && !isPinching && twoFingerPoseActive;
 
   let gesture: HandGestureId | 'pointing' | null = null;
   let confidence = 0.85;
@@ -220,6 +329,11 @@ export function classifyHandLandmarks(
   if (isRockSign) {
     gesture = 'rock_sign';
     confidence = 0.94;
+  }
+  // 1b. Shaka Sign (Thumb + Pinky -> reserved for Tablet Auto-Unlock sequence gate; never triggers single-hand actions)
+  else if (isShaka) {
+    gesture = null;
+    confidence = 0.93;
   }
   // 2. Four Fingers (Primary Hand gate for Two-Hand Zoom Mode)
   else if (isFourFingers) {
@@ -266,6 +380,11 @@ export function classifyHandLandmarks(
       confidence = 0.8;
     }
   }
+  // 8b. Nah Sign (Thumb wedged between Index & Middle knuckles — checked BEFORE Closed Fist so it never locks screen!)
+  else if (isNahSign) {
+    gesture = 'nah_sign';
+    confidence = 0.92;
+  }
   // 9. Closed Fist (all fingers curled)
   else if (!indexOpen && !middleOpen && !ringOpen && !pinkyOpen) {
     gesture = 'closed_fist';
@@ -280,6 +399,8 @@ export function classifyHandLandmarks(
     isTwoFingerDraw,
     isRockSign,
     isFourFingers,
+    isShaka,
+    isNahSign,
     pinchRatio: pinchDist,
     indexTip: { x: indexTip.x, y: indexTip.y },
     pinchPoint,

@@ -4,13 +4,19 @@ import {
   Check,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   Hand,
+  KeyRound,
+  Play,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Tablet,
   Upload,
+  Volume2,
 } from 'lucide-react';
 import {
   isAndroidAccessibilityEnabled,
@@ -40,6 +46,9 @@ import {
   type CameraPerformanceMode,
   type CameraTrackingSettings,
   type HandGestureId,
+  type NahEffectColor,
+  type NahEffectPreset,
+  type NahEffectSettings,
   type TouchGestureId,
 } from '../types/control';
 
@@ -56,6 +65,7 @@ interface SettingsViewProps {
   onCheckForUpdates?: () => void;
   onStartUpdateDownload?: () => void;
   onInstallPendingUpdate?: () => void;
+  onPreviewNahEffect?: () => void;
 }
 
 const ACTION_CATEGORIES: ActionCategory[] = [
@@ -239,6 +249,207 @@ function CameraTuningBlock({
   );
 }
 
+const NAH_PRESET_OPTIONS: Array<{
+  id: NahEffectPreset;
+  label: string;
+  desc: string;
+  defaultHeadline: string;
+  defaultSubtitle: string;
+  defaultColor: NahEffectColor;
+}> = [
+  {
+    id: 'nah_stamp',
+    label: 'Büyük Nah Damgası',
+    desc: 'Ekrana çarpan resmi damga + şok dalgası',
+    defaultHeadline: 'NAH ALIRSIN!',
+    defaultSubtitle: 'İstek anında reddedildi',
+    defaultColor: 'crimson',
+  },
+  {
+    id: 'error_403',
+    label: 'Yetki Yok · 403',
+    desc: 'Terminal erişim reddedildi uyarısı',
+    defaultHeadline: 'ERİŞİM YOK!',
+    defaultSubtitle: 'Bu işlem için yetkin bulunmuyor',
+    defaultColor: 'amber',
+  },
+  {
+    id: 'confetti_troll',
+    label: 'Sürpriz Patlama',
+    desc: 'Renkli şeritler + retro sürpriz efekti',
+    defaultHeadline: 'SÜRPRİZ: NAH!',
+    defaultSubtitle: 'Beklediğin şey bu değildi',
+    defaultColor: 'violet',
+  },
+  {
+    id: 'custom',
+    label: 'Özel Tema',
+    desc: 'Kendi başlık, alt yazı ve rengini seç',
+    defaultHeadline: 'OLMAZ ÖYLE ŞEY!',
+    defaultSubtitle: 'Özel ekran mesajı',
+    defaultColor: 'emerald',
+  },
+];
+
+const NAH_COLOR_OPTIONS: Array<{ id: NahEffectColor; label: string; dotClass: string }> = [
+  { id: 'crimson', label: 'Kırmızı', dotClass: 'bg-rose-600' },
+  { id: 'amber', label: 'Altın', dotClass: 'bg-amber-500' },
+  { id: 'emerald', label: 'Zümrüt', dotClass: 'bg-emerald-600' },
+  { id: 'violet', label: 'Mor', dotClass: 'bg-violet-600' },
+];
+
+function NahEffectSettingsCard({
+  effect,
+  onPatch,
+  onPreview,
+}: {
+  effect: NahEffectSettings;
+  onPatch: (patch: Partial<NahEffectSettings>) => void;
+  onPreview?: () => void;
+}) {
+  const handleSelectPreset = (presetItem: (typeof NAH_PRESET_OPTIONS)[number]) => {
+    const knownDefaultHeadlines = new Set(NAH_PRESET_OPTIONS.map((p) => p.defaultHeadline));
+    const knownDefaultSubtitles = new Set(NAH_PRESET_OPTIONS.map((p) => p.defaultSubtitle));
+    onPatch({
+      preset: presetItem.id,
+      color: presetItem.defaultColor,
+      headline: knownDefaultHeadlines.has(effect.headline) ? presetItem.defaultHeadline : effect.headline,
+      subtitle: knownDefaultSubtitles.has(effect.subtitle) ? presetItem.defaultSubtitle : effect.subtitle,
+    });
+  };
+
+  return (
+    <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-rose-500/35 p-4 sm:p-5 space-y-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        <div>
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-rose-500 shrink-0" />
+            Nah İşareti · İkonik Ekran Efekti Özelleştirme
+          </h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            Kameraya Nah işareti yapıldığında ekranda (ve Android tablette tüm uygulamaların üstünde) belirecek efekti
+            seçip özelleştirin.
+          </p>
+        </div>
+        {onPreview && (
+          <button
+            type="button"
+            onClick={onPreview}
+            className="min-h-[38px] px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Play className="w-3.5 h-3.5" />
+            Efekti Şimdi Test Et
+          </button>
+        )}
+      </div>
+
+      {/* Preset Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+        {NAH_PRESET_OPTIONS.map((item) => {
+          const selected = effect.preset === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => handleSelectPreset(item)}
+              className={`text-left p-3 rounded-xl border transition-colors cursor-pointer ${
+                selected
+                  ? 'bg-rose-500/10 border-rose-500 text-slate-900 dark:text-white'
+                  : 'bg-slate-50 dark:bg-[#0E1013] border-slate-200 dark:border-[#262B35] text-slate-700 dark:text-slate-300 hover:border-rose-400/60'
+              }`}
+            >
+              <div className="text-xs font-semibold">{item.label}</div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">{item.desc}</div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Headline & Subtitle Inputs */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label className="block">
+          <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Büyük Başlık Yazısı</span>
+          <input
+            type="text"
+            maxLength={32}
+            value={effect.headline}
+            onChange={(e) => onPatch({ headline: e.target.value })}
+            placeholder="NAH ALIRSIN!"
+            className="mt-1.5 w-full min-h-[40px] px-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#2A303C] text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-rose-500"
+          />
+        </label>
+        <label className="block">
+          <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Alt Yazı (İsteğe Bağlı)</span>
+          <input
+            type="text"
+            maxLength={60}
+            value={effect.subtitle}
+            onChange={(e) => onPatch({ subtitle: e.target.value })}
+            placeholder="İstek anında reddedildi"
+            className="mt-1.5 w-full min-h-[40px] px-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#2A303C] text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-rose-500"
+          />
+        </label>
+      </div>
+
+      {/* Color, Duration, and Sound Controls */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-center pt-1">
+        <div>
+          <div className="text-xs text-slate-600 dark:text-slate-300 mb-1.5">Vurgu Rengi</div>
+          <div className="flex flex-wrap gap-1.5">
+            {NAH_COLOR_OPTIONS.map((c) => {
+              const active = effect.color === c.id;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => onPatch({ color: c.id })}
+                  className={`min-h-[34px] px-2.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    active
+                      ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-slate-900 dark:border-white'
+                      : 'bg-slate-50 dark:bg-[#0E1013] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#2A303C]'
+                  }`}
+                >
+                  <span className={`w-2.5 h-2.5 rounded-full ${c.dotClass}`} />
+                  {c.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <label className="block">
+          <div className="flex items-center justify-between text-xs mb-1.5">
+            <span className="text-slate-600 dark:text-slate-300">Ekranda Kalma Süresi</span>
+            <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+              {(effect.durationMs / 1000).toFixed(1)} sn
+            </span>
+          </div>
+          <input
+            type="range"
+            min={1400}
+            max={4500}
+            step={100}
+            value={effect.durationMs}
+            onChange={(e) => onPatch({ durationMs: Number(e.target.value) })}
+            className="w-full accent-rose-600 cursor-pointer"
+          />
+        </label>
+
+        <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer md:justify-end">
+          <input
+            type="checkbox"
+            checked={effect.soundEnabled}
+            onChange={(e) => onPatch({ soundEnabled: e.target.checked })}
+            className="w-4 h-4 rounded accent-rose-600"
+          />
+          <Volume2 className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+          İkonik ses efekti (Boom / Uyarı)
+        </label>
+      </div>
+    </div>
+  );
+}
+
 export function SettingsView({
   settings,
   initialSection = 'touch',
@@ -250,11 +461,13 @@ export function SettingsView({
   onCheckForUpdates,
   onStartUpdateDownload,
   onInstallPendingUpdate,
+  onPreviewNahEffect,
 }: SettingsViewProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [syncedNotice, setSyncedNotice] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [showRepoEditor, setShowRepoEditor] = useState(false);
+  const [showUnlockPin, setShowUnlockPin] = useState(false);
   const [isNativeAndroid] = useState(() => isAndroidNativeBridgeAvailable());
   const [accessibilityActive, setAccessibilityActive] = useState(() => isAndroidAccessibilityEnabled());
   const [installedVersion] = useState(() => getInstalledAppVersion());
@@ -303,7 +516,8 @@ export function SettingsView({
   };
 
   const handleExportProfile = () => {
-    const blob = new Blob([JSON.stringify(settings, null, 2)], { type: 'application/json' });
+    const safeSettings: AppSettings = { ...settings, tabletUnlockPin: '' };
+    const blob = new Blob([JSON.stringify(safeSettings, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -330,6 +544,7 @@ export function SettingsView({
           touchMappings: { ...DEFAULT_SETTINGS.touchMappings, ...(parsed.touchMappings ?? {}) },
           phoneHandMappings: { ...DEFAULT_SETTINGS.phoneHandMappings, ...(parsed.phoneHandMappings ?? {}) },
           tabletHandMappings: { ...DEFAULT_SETTINGS.tabletHandMappings, ...(parsed.tabletHandMappings ?? {}) },
+          nahEffect: { ...DEFAULT_SETTINGS.nahEffect, ...(parsed.nahEffect ?? {}) },
         });
       } catch {
         setImportError('Profil dosyası okunamadı. Geçerli bir AsafAir JSON dosyası seçin.');
@@ -534,6 +749,17 @@ export function SettingsView({
             }
           />
 
+          <NahEffectSettingsCard
+            effect={settings.nahEffect}
+            onPatch={(patch) =>
+              onChangeSettings({
+                ...settings,
+                nahEffect: { ...settings.nahEffect, ...patch },
+              })
+            }
+            onPreview={onPreviewNahEffect}
+          />
+
           <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] overflow-hidden">
             <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-[#262B35]">
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -577,6 +803,17 @@ export function SettingsView({
                 tabletCamera: { ...settings.tabletCamera, ...patch },
               })
             }
+          />
+
+          <NahEffectSettingsCard
+            effect={settings.nahEffect}
+            onPatch={(patch) =>
+              onChangeSettings({
+                ...settings,
+                nahEffect: { ...settings.nahEffect, ...patch },
+              })
+            }
+            onPreview={onPreviewNahEffect}
           />
 
           <div className="rounded-2xl bg-white dark:bg-[#16191F] border border-slate-200 dark:border-[#262B35] overflow-hidden">
@@ -678,6 +915,54 @@ export function SettingsView({
                 className="mt-1.5 w-full min-h-[42px] px-3 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#2A303C] text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
               />
             </label>
+
+            <div className="pt-2 border-t border-slate-100 dark:border-[#232832] space-y-2">
+              <label className="block">
+                <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                  <KeyRound className="w-3.5 h-3.5 text-amber-500" />
+                  Tablet Otomatik Kilit Açma Şifresi (PIN / Şifre)
+                </span>
+                <div className="mt-1.5 flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <input
+                      type={showUnlockPin ? 'text' : 'password'}
+                      maxLength={32}
+                      autoComplete="off"
+                      value={settings.tabletUnlockPin}
+                      onChange={(e) => onChangeSettings({ ...settings, tabletUnlockPin: e.target.value })}
+                      placeholder="Örn: 1234 veya şifreniz"
+                      className="w-full min-h-[42px] pl-3 pr-10 rounded-xl bg-slate-50 dark:bg-[#0E1013] border border-slate-200 dark:border-[#2A303C] text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-amber-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowUnlockPin((v) => !v)}
+                      aria-label={showUnlockPin ? 'Şifreyi gizle' : 'Şifreyi göster'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                    >
+                      {showUnlockPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                  {settings.tabletUnlockPin && (
+                    <button
+                      type="button"
+                      onClick={() => onChangeSettings({ ...settings, tabletUnlockPin: '' })}
+                      className="min-h-[42px] px-3 rounded-xl bg-slate-100 dark:bg-[#1E232D] hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-red-600 dark:hover:text-red-400 whitespace-nowrap cursor-pointer"
+                    >
+                      Temizle
+                    </button>
+                  )}
+                </div>
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
+                  Ana elde <span className="font-semibold text-slate-700 dark:text-slate-300">Başparmak + Serçe</span>{' '}
+                  açıkken 2. elde sırasıyla{' '}
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">
+                    Rock → Zafer → Başparmak + Serçe
+                  </span>{' '}
+                  yapıldığında tablet ekranı uyandırılıp bu şifre otomatik girilir. Yalnızca cihazda saklanır, JSON
+                  yedeklere dahil edilmez.
+                </span>
+              </label>
+            </div>
 
             <div className="pt-2 border-t border-slate-100 dark:border-[#232832] space-y-2">
               <div className="text-xs font-medium text-slate-700 dark:text-slate-300">Profil Yedekleme</div>

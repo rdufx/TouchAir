@@ -126,7 +126,7 @@ async function startServer() {
   const wss = new WebSocketServer({
     server,
     path: '/ws',
-    maxPayload: 32 * 1024,
+    maxPayload: 128 * 1024,
   });
 
   wss.on('connection', (ws) => {
@@ -275,6 +275,35 @@ async function startServer() {
         case 'action:trigger': {
           const action = sanitizeLabel(msg.action, 40);
           if (!action) return;
+          const validPresets = new Set(['nah_stamp', 'error_403', 'confetti_troll', 'custom']);
+          const validColors = new Set(['crimson', 'amber', 'emerald', 'violet']);
+          let nahEffect:
+            | {
+                preset: 'nah_stamp' | 'error_403' | 'confetti_troll' | 'custom';
+                headline: string;
+                subtitle: string;
+                color: 'crimson' | 'amber' | 'emerald' | 'violet';
+                durationMs: number;
+                soundEnabled: boolean;
+              }
+            | undefined;
+          if (msg.nahEffect && typeof msg.nahEffect === 'object') {
+            const raw = msg.nahEffect;
+            nahEffect = {
+              preset:
+                typeof raw.preset === 'string' && validPresets.has(raw.preset)
+                  ? (raw.preset as 'nah_stamp' | 'error_403' | 'confetti_troll' | 'custom')
+                  : 'nah_stamp',
+              headline: sanitizeLabel(raw.headline, 32) || 'NAH ALIRSIN!',
+              subtitle: sanitizeLabel(raw.subtitle, 60),
+              color:
+                typeof raw.color === 'string' && validColors.has(raw.color)
+                  ? (raw.color as 'crimson' | 'amber' | 'emerald' | 'violet')
+                  : 'crimson',
+              durationMs: Math.round(clampNumber(raw.durationMs, 1200, 5000) || 2400),
+              soundEnabled: raw.soundEnabled !== false,
+            };
+          }
           broadcastToRoom(
             room,
             {
@@ -286,6 +315,8 @@ async function startServer() {
                   : 'touchpad',
               gestureLabel: sanitizeLabel(msg.gestureLabel, 80),
               customLabel: msg.customLabel ? sanitizeLabel(msg.customLabel, 40) : undefined,
+              pin: msg.pin ? sanitizeLabel(msg.pin, 32) : undefined,
+              nahEffect,
               senderId: client.id,
             },
             client.id
@@ -302,6 +333,44 @@ async function startServer() {
           if (msg.settings && typeof msg.settings === 'object') {
             broadcastToRoom(room, { type: 'settings:sync', settings: msg.settings, senderId: client.id }, client.id);
           }
+          break;
+        }
+        case 'apps:scan': {
+          broadcastToRoom(room, { type: 'apps:scan', senderId: client.id }, client.id);
+          break;
+        }
+        case 'apps:list': {
+          if (Array.isArray(msg.apps)) {
+            const validCats = new Set(['core', 'media', 'social', 'notes', 'tools', 'other']);
+            const apps = msg.apps
+              .slice(0, 180)
+              .map((item) => {
+                const packageName = sanitizeLabel(item?.packageName, 120);
+                const label = sanitizeLabel(item?.label, 60);
+                const category =
+                  typeof item?.category === 'string' && validCats.has(item.category)
+                    ? (item.category as 'core' | 'media' | 'social' | 'notes' | 'tools' | 'other')
+                    : undefined;
+                return packageName && label ? { packageName, label, category } : null;
+              })
+              .filter((item): item is NonNullable<typeof item> => item !== null);
+            const scannedAt = typeof msg.scannedAt === 'number' && Number.isFinite(msg.scannedAt)
+              ? msg.scannedAt
+              : Date.now();
+            broadcastToRoom(room, { type: 'apps:list', apps, scannedAt, senderId: client.id }, client.id);
+          }
+          break;
+        }
+        case 'app:launch': {
+          const packageName = sanitizeLabel(msg.packageName, 120);
+          const label = sanitizeLabel(msg.label, 60);
+          const aliasKey = msg.aliasKey ? sanitizeLabel(msg.aliasKey, 40) : undefined;
+          if (!packageName && !aliasKey && !label) return;
+          broadcastToRoom(
+            room,
+            { type: 'app:launch', packageName, label: label || packageName, aliasKey, senderId: client.id },
+            client.id
+          );
           break;
         }
       }

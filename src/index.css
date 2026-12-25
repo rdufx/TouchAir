@@ -51,6 +51,61 @@
   background-image: radial-gradient(circle, rgba(148, 163, 184, 0.11) 1px, transparent 1px);
 }
 
+@keyframes nah-slam {
+  0% {
+    opacity: 0;
+    transform: scale(2.15) rotate(-14deg);
+  }
+  38% {
+    opacity: 1;
+    transform: scale(0.92) rotate(3deg);
+  }
+  58% {
+    transform: scale(1.04) rotate(-2deg);
+  }
+  78% {
+    transform: scale(0.99) rotate(0.5deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(-2.5deg);
+  }
+}
+
+@keyframes nah-shockwave {
+  0% {
+    opacity: 0.9;
+    transform: scale(0.45);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.4);
+  }
+}
+
+@keyframes nah-shard {
+  0% {
+    opacity: 1;
+    transform: translate(0, 0) scale(0.6) rotate(0deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(var(--tx), var(--ty)) scale(1.1) rotate(var(--rot));
+  }
+}
+
+.animate-nah-slam {
+  animation: nah-slam 360ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-nah-shockwave {
+  animation: nah-shockwave 620ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-nah-shard {
+  animation: nah-shard 880ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

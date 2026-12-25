@@ -5,13 +5,17 @@ import {
   type ActionId,
   type AppSettings,
   type InputSource,
+  type NahEffectSettings,
+  type RemoteAppInfo,
 } from '../types/control';
 
 const SETTINGS_STORAGE_KEY = 'touchair_settings_v1';
 const FOUR_FINGERS_ZOOM_MIGRATION_KEY = 'asafair_migrated_4f_zoom_v2';
+const FIST_PALM_MIGRATION_KEY = 'asafair_migrated_fist_palm_v1';
 const ROOM_STORAGE_KEY = 'touchair_last_room_v1';
 const LAN_HOST_STORAGE_KEY = 'touchair_lan_host_v1';
 const TAILSCALE_TARGETS_STORAGE_KEY = 'asafair_tailscale_targets_v1';
+const REMOTE_APPS_STORAGE_KEY = 'asafair_remote_apps_v1';
 
 export interface LanDiscoveredHost {
   ip: string;
@@ -39,6 +43,9 @@ interface TouchAirAndroidBridge {
   onScrollDelta?: (dx: number, dy: number) => void;
   onVolumeSet?: (percent: number) => void;
   onTextInput?: (text: string) => void;
+  setUnlockPin?: (pin: string) => void;
+  getInstalledApps?: () => string;
+  launchApp?: (packageName: string, fallbackQuery: string) => boolean;
   isAccessibilityEnabled?: () => boolean;
   isCursorOverlayAttached?: () => boolean;
   canDrawOverlays?: () => boolean;
@@ -463,10 +470,29 @@ export function loadSettings(): AppSettings {
       tabletHandMappings.four_fingers = 'two_hand_zoom_mode';
     }
 
+    const needsFistPalmMigration = !localStorage.getItem(FIST_PALM_MIGRATION_KEY);
+    if (needsFistPalmMigration || phoneHandMappings.closed_fist === 'volume_mute') {
+      phoneHandMappings.closed_fist = 'lock_screen';
+    }
+    if (needsFistPalmMigration || tabletHandMappings.closed_fist === 'volume_mute') {
+      tabletHandMappings.closed_fist = 'lock_screen';
+    }
+    if (needsFistPalmMigration || phoneHandMappings.open_palm === 'media_play_pause') {
+      phoneHandMappings.open_palm = 'home';
+    }
+    if (needsFistPalmMigration || tabletHandMappings.open_palm === 'media_play_pause') {
+      tabletHandMappings.open_palm = 'home';
+    }
+
     const mergedSettings: AppSettings = {
       ...DEFAULT_SETTINGS,
       ...parsed,
       githubRepo: (parsed.githubRepo ?? '').trim() || DEFAULT_SETTINGS.githubRepo,
+      tabletUnlockPin: typeof parsed.tabletUnlockPin === 'string' ? parsed.tabletUnlockPin.slice(0, 32) : '',
+      nahEffect: {
+        ...DEFAULT_SETTINGS.nahEffect,
+        ...(parsed.nahEffect ?? {}),
+      },
       touchpad: {
         ...DEFAULT_SETTINGS.touchpad,
         ...(parsed.touchpad ?? {}),
@@ -487,9 +513,14 @@ export function loadSettings(): AppSettings {
       tabletHandMappings,
     };
 
-    if (needsFourFingersZoomMigration) {
+    if (needsFourFingersZoomMigration || needsFistPalmMigration) {
       try {
-        localStorage.setItem(FOUR_FINGERS_ZOOM_MIGRATION_KEY, '1');
+        if (needsFourFingersZoomMigration) {
+          localStorage.setItem(FOUR_FINGERS_ZOOM_MIGRATION_KEY, '1');
+        }
+        if (needsFistPalmMigration) {
+          localStorage.setItem(FIST_PALM_MIGRATION_KEY, '1');
+        }
         localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(mergedSettings));
       } catch {
         // ignore storage errors
@@ -620,6 +651,82 @@ export function dispatchNativeTextBridge(text: string): void {
   }
 }
 
+export function setAndroidUnlockPin(pin: string): void {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.setUnlockPin === 'function') {
+      bridge.setUnlockPin(pin.trim().slice(0, 32));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function getAndroidInstalledApps(): RemoteAppInfo[] {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.getInstalledApps === 'function') {
+      const raw = bridge.getInstalledApps();
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .filter((item): item is RemoteAppInfo => Boolean(item && typeof item.packageName === 'string' && typeof item.label === 'string'))
+        .map((item) => ({
+          packageName: item.packageName.trim(),
+          label: item.label.trim(),
+          category: item.category,
+        }))
+        .filter((item) => item.packageName.length > 0 && item.label.length > 0)
+        .slice(0, 180);
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+export function launchAndroidApp(packageName: string, fallbackQuery = ''): boolean {
+  try {
+    const bridge = getAndroidBridge();
+    if (bridge && typeof bridge.launchApp === 'function') {
+      return Boolean(bridge.launchApp(packageName.trim(), fallbackQuery.trim()));
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export function loadCachedRemoteApps(): { apps: RemoteAppInfo[]; scannedAt: number } {
+  try {
+    const raw = localStorage.getItem(REMOTE_APPS_STORAGE_KEY);
+    if (!raw) return { apps: [], scannedAt: 0 };
+    const parsed = JSON.parse(raw) as { apps?: RemoteAppInfo[]; scannedAt?: number };
+    if (!Array.isArray(parsed.apps)) return { apps: [], scannedAt: 0 };
+    const clean = parsed.apps
+      .filter((item) => item && typeof item.packageName === 'string' && typeof item.label === 'string')
+      .slice(0, 180);
+    return {
+      apps: clean,
+      scannedAt: typeof parsed.scannedAt === 'number' ? parsed.scannedAt : 0,
+    };
+  } catch {
+    return { apps: [], scannedAt: 0 };
+  }
+}
+
+export function saveCachedRemoteApps(apps: RemoteAppInfo[], scannedAt: number): void {
+  try {
+    localStorage.setItem(
+      REMOTE_APPS_STORAGE_KEY,
+      JSON.stringify({ apps: apps.slice(0, 180), scannedAt })
+    );
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Dispatches structured events so the Android Capacitor native AccessibilityService
  * can execute AsafAir actions system-wide on the controlled tablet.
@@ -629,6 +736,8 @@ export function dispatchNativeActionBridge(payload: {
   source: InputSource;
   gestureLabel: string;
   customLabel?: string;
+  pin?: string;
+  nahEffect?: NahEffectSettings;
 }): void {
   if (typeof window === 'undefined') return;
   try {
